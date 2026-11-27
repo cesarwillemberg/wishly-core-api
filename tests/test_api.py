@@ -1,4 +1,7 @@
 import sqlite3
+from datetime import datetime, timezone
+
+import pytest
 
 from app.extractor import Extracted
 
@@ -433,6 +436,254 @@ def test_existing_lists_gain_an_owner_membership(tmp_path, monkeypatch):
     row = raw.execute("SELECT user_id, role FROM list_members WHERE list_id = ?", ("list-1",)).fetchone()
     raw.close()
     assert row == ("user-1", "owner")
+
+
+def test_email_invites_migration_and_active_uniqueness(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    from app import db as database
+
+    db_file = tmp_path / "email-invites.db"
+    monkeypatch.setenv("WISHLY_DB", str(db_file))
+    monkeypatch.delenv("QUERO_DB", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    root = Path(database.__file__).resolve().parents[1]
+    cfg = Config(str(root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(root / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", database.sqlalchemy_url())
+    command.upgrade(cfg, "009_profile")
+    command.upgrade(cfg, "head")
+
+    raw = sqlite3.connect(db_file)
+    columns = {row[1] for row in raw.execute("PRAGMA table_info(email_invites)")}
+    assert columns == {
+        "id",
+        "list_id",
+        "email",
+        "role",
+        "token_digest",
+        "expires_at",
+        "status",
+        "created_at",
+        "updated_at",
+        "accepted_by",
+        "accepted_at",
+    }
+    indexes = {
+        row[1]: row[2]
+        for row in raw.execute("PRAGMA index_list(email_invites)")
+    }
+    assert indexes["uq_email_invites_list_email_active"] == 1
+    assert indexes["uq_email_invites_token_digest"] == 1
+    active_index = raw.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+        ("uq_email_invites_list_email_active",),
+    ).fetchone()[0]
+    assert "WHERE status IN ('pending', 'failed')" in active_index
+
+    raw.execute(
+        """
+        INSERT INTO email_invites
+            (id, list_id, email, role, token_digest, expires_at, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        ("invite-1", "list-1", "ana@example.com", "editor", "digest-1", "2030-01-01", "pending", "now", "now"),
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        raw.execute(
+            """
+            INSERT INTO email_invites
+                (id, list_id, email, role, token_digest, expires_at, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "invite-2",
+                "list-1",
+                "ana@example.com",
+                "viewer",
+                "digest-2",
+                "2030-01-01",
+                "failed",
+                "now",
+                "now",
+            ),
+        )
+    raw.execute("UPDATE email_invites SET status = 'accepted' WHERE id = ?", ("invite-1",))
+    raw.execute(
+        """
+        INSERT INTO email_invites
+            (id, list_id, email, role, token_digest, expires_at, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        ("invite-2", "list-1", "ana@example.com", "viewer", "digest-2", "2030-01-01", "pending", "now", "now"),
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        raw.execute(
+            """
+            INSERT INTO email_invites
+                (id, list_id, email, role, token_digest, expires_at, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "invite-3",
+                "list-2",
+                "bia@example.com",
+                "viewer",
+                "digest-2",
+                "2030-01-01",
+                "pending",
+                "now",
+                "now",
+            ),
+        )
+    raw.rollback()
+    raw.close()
+
+
+def test_db_email_invite_rotation_and_status_transitions(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    from app import db as database
+
+    monkeypatch.setenv("WISHLY_DB", str(tmp_path / "email-invite-ops.db"))
+    monkeypatch.delenv("QUERO_DB", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    database.migrate()
+
+    owner = database.register_user("owner@example.com", "hash")
+    invitee = database.register_user("invitee@example.com", "hash")
+    other_user = database.register_user("other@example.com", "hash")
+    list_id = database.lists_for_user(owner["id"])[0]["id"]
+    future = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+    past = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+
+    created = database.upsert_email_invite(
+        list_id, " Invitee@Example.com ", "editor", "digest-1", future
+    )
+    assert created["email"] == "invitee@example.com"
+    assert "token_digest" not in created
+    with database.connect() as conn:
+        stored = conn.execute("SELECT token_digest FROM email_invites WHERE id = ?", (created["id"],)).fetchone()
+        assert stored["token_digest"] == "digest-1"
+
+    rotated = database.upsert_email_invite(
+        list_id, "invitee@example.com", "viewer", "digest-2", future
+    )
+    assert rotated["id"] == created["id"]
+    assert rotated["role"] == "viewer"
+    assert database.get_email_invite_by_digest("digest-1") is None
+    assert database.get_email_invite_by_digest("digest-2")["id"] == created["id"]
+    assert "token_digest" not in database.list_email_invites(list_id)[0]
+    rotated_again = database.rotate_email_invite(
+        list_id, created["id"], "digest-rotation", future
+    )
+    assert rotated_again["id"] == created["id"]
+    assert database.get_email_invite_by_digest("digest-2") is None
+    assert database.get_email_invite_by_digest("digest-rotation")["id"] == created["id"]
+
+    with database.connect() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) AS n FROM email_invites WHERE list_id = ? AND email = ?",
+            (list_id, "invitee@example.com"),
+        ).fetchone()["n"] == 1
+
+    assert database.accept_email_invite(created["id"], invitee["id"]) is True
+    assert database.accept_email_invite(created["id"], invitee["id"]) is True
+    assert database.accept_email_invite(created["id"], other_user["id"]) is False
+    assert database.list_members(list_id)[-1]["user_id"] == invitee["id"]
+    with database.connect() as conn:
+        accepted = conn.execute(
+            "SELECT status, accepted_by, accepted_at FROM email_invites WHERE id = ?",
+            (created["id"],),
+        ).fetchone()
+        assert accepted["status"] == "accepted"
+        assert accepted["accepted_by"] == invitee["id"]
+        assert accepted["accepted_at"]
+
+    cancelled = database.upsert_email_invite(list_id, "cancel@example.com", "editor", "digest-3", future)
+    assert database.set_email_invite_status(cancelled["id"], "failed") is True
+    assert database.cancel_pending_email_invite(list_id, " CANCEL@example.com ") is True
+    assert database.cancel_pending_email_invite(list_id, "cancel@example.com") is False
+    assert database.set_email_invite_status(cancelled["id"], "pending") is False
+    replacement = database.upsert_email_invite(list_id, "cancel@example.com", "viewer", "digest-4", future)
+    assert replacement["id"] != cancelled["id"]
+
+    with database.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO email_invites
+                (id, list_id, email, role, token_digest, expires_at, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "expiring-invite",
+                list_id,
+                "expire@example.com",
+                "editor",
+                "digest-5",
+                past,
+                "pending",
+                past,
+                past,
+            ),
+        )
+    expiring = database.upsert_email_invite(list_id, "expire@example.com", "viewer", "digest-6", future)
+    assert expiring["id"] != "expiring-invite"
+    assert database.get_email_invite_by_digest("digest-5") is None
+    with database.connect() as conn:
+        assert conn.execute(
+            "SELECT status FROM email_invites WHERE id = ?", ("expiring-invite",)
+        ).fetchone()["status"] == "expired"
+    assert database.accept_email_invite(expiring["id"], other_user["id"]) is False
+    assert database.get_email_invite_by_digest("digest-6") is not None
+
+    with database.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO email_invites
+                (id, list_id, email, role, token_digest, expires_at, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "expired-on-list",
+                list_id,
+                "listed-expired@example.com",
+                "viewer",
+                "digest-7",
+                past,
+                "pending",
+                past,
+                past,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO email_invites
+                (id, list_id, email, role, token_digest, expires_at, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "expired-on-accept",
+                list_id,
+                "invitee@example.com",
+                "viewer",
+                "digest-8",
+                past,
+                "pending",
+                past,
+                past,
+            ),
+        )
+    assert database.accept_email_invite("expired-on-accept", invitee["id"]) is False
+    with database.connect() as conn:
+        assert conn.execute(
+            "SELECT status FROM email_invites WHERE id = ?", ("expired-on-accept",)
+        ).fetchone()["status"] == "expired"
+    listed_invites = database.list_email_invites(list_id)
+    assert next(invite for invite in listed_invites if invite["id"] == "expired-on-list")["status"] == "expired"
 
 
 def test_collaboration_roles_invites_and_viewer_cannot_write(client, monkeypatch):
