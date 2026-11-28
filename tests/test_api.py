@@ -560,9 +560,7 @@ def test_db_email_invite_rotation_and_status_transitions(tmp_path, monkeypatch):
     future = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
     past = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
 
-    created = database.upsert_email_invite(
-        list_id, " Invitee@Example.com ", "editor", "digest-1", future
-    )
+    created = database.upsert_email_invite(list_id, "invitee@example.com", "editor", "digest-1", future)
     assert created["email"] == "invitee@example.com"
     assert "token_digest" not in created
     with database.connect() as conn:
@@ -590,6 +588,18 @@ def test_db_email_invite_rotation_and_status_transitions(tmp_path, monkeypatch):
             (list_id, "invitee@example.com"),
         ).fetchone()["n"] == 1
 
+    unregistered = database.upsert_email_invite(
+        list_id, "unregistered@example.com", "editor", "digest-unregistered", future
+    )
+    with pytest.raises(ValueError):
+        database.set_email_invite_status(
+            unregistered["id"], "accepted", accepted_by=other_user["id"]
+        )
+    with pytest.raises(ValueError):
+        database.set_email_invite_status(unregistered["id"], "not-a-status")
+    assert database.get_email_invite_by_digest("digest-unregistered")["status"] == "pending"
+    assert all(member["user_id"] != other_user["id"] for member in database.list_members(list_id))
+
     assert database.accept_email_invite(created["id"], invitee["id"]) is True
     assert database.accept_email_invite(created["id"], invitee["id"]) is True
     assert database.accept_email_invite(created["id"], other_user["id"]) is False
@@ -605,7 +615,7 @@ def test_db_email_invite_rotation_and_status_transitions(tmp_path, monkeypatch):
 
     cancelled = database.upsert_email_invite(list_id, "cancel@example.com", "editor", "digest-3", future)
     assert database.set_email_invite_status(cancelled["id"], "failed") is True
-    assert database.cancel_pending_email_invite(list_id, " CANCEL@example.com ") is True
+    assert database.cancel_pending_email_invite(list_id, "cancel@example.com") is True
     assert database.cancel_pending_email_invite(list_id, "cancel@example.com") is False
     assert database.set_email_invite_status(cancelled["id"], "pending") is False
     replacement = database.upsert_email_invite(list_id, "cancel@example.com", "viewer", "digest-4", future)

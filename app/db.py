@@ -1175,12 +1175,8 @@ def remove_member(list_id: str, user_id: str) -> bool:
         return cursor.rowcount > 0
 
 
-_EMAIL_INVITE_STATUSES = {"pending", "failed", "accepted", "cancelled", "expired"}
+_EMAIL_INVITE_STATUSES = {"pending", "failed", "cancelled", "expired"}
 _ACTIVE_EMAIL_INVITE_STATUSES = ("pending", "failed")
-
-
-def _normalize_invite_email(email: str) -> str:
-    return email.strip().lower()
 
 
 def _normalize_invite_expiry(expires_at: str) -> str:
@@ -1220,7 +1216,7 @@ def _expire_email_invites(
         params.append(list_id)
     if email is not None:
         where.append("email = ?")
-        params.append(_normalize_invite_email(email))
+        params.append(email)
     if invite_id is not None:
         where.append("id = ?")
         params.append(invite_id)
@@ -1242,20 +1238,19 @@ def upsert_email_invite(
 ) -> dict:
     if role not in {"editor", "viewer"}:
         raise ValueError("Escolha Pode editar ou Só pode ver.")
-    normalized_email = _normalize_invite_email(email)
-    if not normalized_email:
+    if not email:
         raise ValueError("Informe um e-mail válido.")
     expiry = _normalize_invite_expiry(expires_at)
     now = utc_now()
     status = "pending" if expiry > now else "expired"
     with connect() as conn:
-        _expire_email_invites(conn, list_id=list_id, email=normalized_email)
+        _expire_email_invites(conn, list_id=list_id, email=email)
         existing = conn.execute(
             """
             SELECT id FROM email_invites
             WHERE list_id = ? AND email = ? AND status IN ('pending', 'failed')
             """,
-            (list_id, normalized_email),
+            (list_id, email),
         ).fetchone()
         if existing is None:
             invite_id = str(uuid4())
@@ -1265,7 +1260,7 @@ def upsert_email_invite(
                     (id, list_id, email, role, token_digest, expires_at, status, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (invite_id, list_id, normalized_email, role, token_digest, expiry, status, now, now),
+                (invite_id, list_id, email, role, token_digest, expiry, status, now, now),
             )
         else:
             invite_id = existing["id"]
@@ -1340,7 +1335,7 @@ def cancel_pending_email_invite(list_id: str, email: str) -> bool:
             SET status = 'cancelled', updated_at = ?
             WHERE list_id = ? AND email = ? AND status IN ('pending', 'failed')
             """,
-            (now, list_id, _normalize_invite_email(email)),
+            (now, list_id, email),
         )
         return cursor.rowcount > 0
 
@@ -1391,7 +1386,7 @@ def accept_email_invite(invite_id: str, user_id: str) -> bool:
             return False
 
         user = conn.execute("SELECT email FROM users WHERE id = ?", (user_id,)).fetchone()
-        if user is None or _normalize_invite_email(user["email"]) != invite["email"]:
+        if user is None or user["email"] != invite["email"]:
             return False
         if invite["role"] not in {"editor", "viewer"}:
             return False
