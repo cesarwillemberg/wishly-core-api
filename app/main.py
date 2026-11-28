@@ -14,7 +14,7 @@ import threading
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
 
@@ -29,7 +29,7 @@ from app import db
 from app.auth import current_user, hash_password, issue_token, jwt_secret, password_needs_rehash, verify_password
 from app.extractor import PENDING_NAME, Extracted, extract_product, fallback_product_name, is_block_title, store_name
 from app.fetch import ensure_public_url, fetch_image
-from app.limit import limit_account, limit_auth, limit_scrape
+from app.limit import limit_account, limit_auth, limit_invite, limit_scrape
 from app.share_codes import new_short_code
 
 logger = logging.getLogger("wishly.api")
@@ -148,6 +148,10 @@ class MemberBody(BaseModel):
 class RoleBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
     role: str
+
+
+class InviteEmailDeliveryError(Exception):
+    """A safe, provider-independent invitation email delivery failure."""
 
 
 def _web_dir() -> Path:
@@ -633,6 +637,68 @@ def _send_price_email(email: str, title: str, body: str) -> None:
         )
     except Exception:
         logger.info("price email failed for %s", email)
+
+
+def _send_invitation_email(email: str, *, list_name: str, role: str, token: str) -> None:
+    key = (os.environ.get("RESEND_API_KEY") or "").strip()
+    sender = (os.environ.get("WISHLY_EMAIL_FROM") or "").strip()
+    if not key or not sender:
+        raise InviteEmailDeliveryError("Invitation email delivery is not configured.")
+
+    role_label = "Pode editar (editor)" if role == "editor" else "Só pode ver (viewer)"
+    invitation_url = f"{_web_base()}/c/{token}"
+    message = (
+        f"Você recebeu um convite para a lista {list_name} no Wishly.\n"
+        f"Papel: {role_label}.\n"
+        "Este convite é válido por sete dias.\n"
+        f"Para aceitar, acesse: {invitation_url}"
+    )
+    try:
+        import httpx
+
+        response = httpx.post(
+            "https://api.resend.com/emails",
+            headers={"Authorization": f"Bearer {key}"},
+            json={
+                "from": sender,
+                "to": [email],
+                "subject": f"Convite para {list_name} no Wishly",
+                "text": message,
+            },
+            timeout=10,
+        )
+    except httpx.HTTPError as exc:
+        raise InviteEmailDeliveryError("Invitation email provider request failed.") from exc
+    if not 200 <= response.status_code < 300:
+        raise InviteEmailDeliveryError("Invitation email provider rejected the request.")
+
+
+def _email_invite_expiry() -> str:
+    return (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+
+
+def _email_invite_public(invite: dict) -> dict:
+    return {
+        key: invite[key]
+        for key in ("id", "email", "role", "expires_at", "status", "created_at")
+    }
+
+
+def _deliver_email_invite(invite: dict, *, list_name: str, token: str) -> None:
+    try:
+        _send_invitation_email(
+            invite["email"],
+            list_name=list_name,
+            role=invite["role"],
+            token=token,
+        )
+    except InviteEmailDeliveryError:
+        db.set_email_invite_status(invite["id"], "failed")
+        db.commit_request()
+        raise HTTPException(
+            502,
+            "Não foi possível enviar o convite por e-mail. Tente novamente.",
+        ) from None
 
 
 def _apply_scraped_name(changes: dict, extracted: Extracted, url: str, *, update_name: bool) -> None:
@@ -1163,14 +1229,56 @@ def preview_invite(code: str, user: dict = Depends(current_user)):
     return {"list_id": found["id"], "name": found["name"], "role": found["invite_role"]}
 
 
+@app.get("/api/invites/{token}/preview")
+def preview_any_invite(token: str):
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    email_invite = db.get_email_invite_by_digest(digest)
+    if email_invite is not None and email_invite["status"] in {"pending", "failed"}:
+        list_name = db.get_list_name(email_invite["list_id"])
+        if list_name is None:
+            raise HTTPException(404, "Esse convite não está mais disponível.")
+        return {
+            "kind": "email",
+            "list_id": email_invite["list_id"],
+            "list_name": list_name,
+            "role": email_invite["role"],
+            "expires_at": email_invite["expires_at"],
+        }
+
+    found = db.get_invite(token)
+    if found is None:
+        raise HTTPException(404, "Esse convite não está mais disponível.")
+    return {
+        "kind": "link",
+        "list_id": found["id"],
+        "list_name": found["name"],
+        "role": found["invite_role"],
+        "expires_at": None,
+    }
+
+
 @app.post("/api/invites/{code}/accept")
 def accept_invite(code: str, request: Request, user: dict = Depends(current_user)):
     found = db.get_invite(code)
-    if found is None:
+    if found is not None:
+        if found["user_id"] != user["id"]:
+            db.add_member(found["id"], user["id"], found["invite_role"])
+        updated = db.get_list_for_member(found["id"], user["id"])
+        if updated is None:
+            raise HTTPException(404, "Lista não encontrada.")
+        return _present_list(updated, request)
+
+    email_invite = db.get_email_invite_by_digest(
+        hashlib.sha256(code.encode()).hexdigest(),
+        include_accepted=True,
+    )
+    if email_invite is None:
         raise HTTPException(404, "Esse convite não está mais disponível.")
-    if found["user_id"] != user["id"]:
-        db.add_member(found["id"], user["id"], found["invite_role"])
-    updated = db.get_list_for_member(found["id"], user["id"])
+    if _clean_email(user.get("email")) != _clean_email(email_invite["email"]):
+        raise HTTPException(403, "Este convite foi enviado para outro e-mail.")
+    if not db.accept_email_invite(email_invite["id"], user["id"]):
+        raise HTTPException(404, "Esse convite não está mais disponível.")
+    updated = db.get_list_for_member(email_invite["list_id"], user["id"])
     if updated is None:
         raise HTTPException(404, "Lista não encontrada.")
     return _present_list(updated, request)
@@ -1193,7 +1301,102 @@ def invite_member(list_id: str, body: MemberBody, user: dict = Depends(current_u
     if account["id"] == user["id"]:
         raise HTTPException(400, "Você já é o dono desta lista.")
     db.add_member(list_id, account["id"], role)
+    db.cancel_pending_email_invite(list_id, _clean_email(email))
     return {"members": db.list_members(list_id)}
+
+
+@app.post("/api/lists/{list_id}/email-invites")
+def invite_member_by_email(
+    list_id: str,
+    body: MemberBody,
+    request: Request,
+    user: dict = Depends(current_user),
+):
+    found = _access(list_id, user, "owner")
+    role = _clean_invite_role(body.role)
+    email = _clean_email(body.email)
+    account = db.get_user_by_email(_clean_email(email))
+    if account is not None:
+        if account["id"] == user["id"]:
+            raise HTTPException(400, "Você já é o dono desta lista.")
+        db.add_member(list_id, account["id"], role)
+        db.cancel_pending_email_invite(list_id, _clean_email(email))
+        return {"kind": "member", "members": db.list_members(list_id)}
+
+    limit_invite(request)
+    token = secrets.token_urlsafe(32)
+    invite = db.upsert_email_invite(
+        list_id,
+        _clean_email(email),
+        role,
+        hashlib.sha256(token.encode()).hexdigest(),
+        _email_invite_expiry(),
+    )
+    db.commit_request()
+    _deliver_email_invite(invite, list_name=found["name"], token=token)
+    return {"kind": "invite", "invite": _email_invite_public(invite)}
+
+
+@app.get("/api/lists/{list_id}/email-invites")
+def list_email_invites(list_id: str, user: dict = Depends(current_user)):
+    _access(list_id, user, "owner")
+    invites = [
+        _email_invite_public(invite)
+        for invite in db.list_email_invites(list_id)
+        if invite["status"] in {"pending", "failed"}
+    ]
+    return {"invites": invites}
+
+
+@app.post("/api/lists/{list_id}/email-invites/{invite_id}/resend")
+def resend_email_invite(
+    list_id: str,
+    invite_id: str,
+    request: Request,
+    user: dict = Depends(current_user),
+):
+    found = _access(list_id, user, "owner")
+    invite = next(
+        (
+            candidate
+            for candidate in db.list_email_invites(list_id)
+            if candidate["id"] == invite_id and candidate["status"] in {"pending", "failed"}
+        ),
+        None,
+    )
+    if invite is None:
+        raise HTTPException(404, "Esse convite não está mais disponível.")
+    limit_invite(request)
+    token = secrets.token_urlsafe(32)
+    rotated = db.rotate_email_invite(
+        list_id,
+        invite_id,
+        hashlib.sha256(token.encode()).hexdigest(),
+        _email_invite_expiry(),
+    )
+    if rotated is None:
+        raise HTTPException(404, "Esse convite não está mais disponível.")
+    db.commit_request()
+    _deliver_email_invite(rotated, list_name=found["name"], token=token)
+    return {"invite": _email_invite_public(rotated)}
+
+
+@app.delete("/api/lists/{list_id}/email-invites/{invite_id}", status_code=204)
+def cancel_email_invite(list_id: str, invite_id: str, user: dict = Depends(current_user)):
+    _access(list_id, user, "owner")
+    invite = next(
+        (
+            candidate
+            for candidate in db.list_email_invites(list_id)
+            if candidate["id"] == invite_id and candidate["status"] in {"pending", "failed"}
+        ),
+        None,
+    )
+    if invite is None:
+        raise HTTPException(404, "Esse convite não está mais disponível.")
+    if not db.cancel_pending_email_invite(list_id, _clean_email(invite["email"])):
+        raise HTTPException(404, "Esse convite não está mais disponível.")
+    return Response(status_code=204)
 
 
 @app.patch("/api/lists/{list_id}/members/{member_id}")

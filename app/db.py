@@ -1287,17 +1287,24 @@ def list_email_invites(list_id: str) -> list[dict]:
     return [_email_invite_from_row(row) for row in rows]
 
 
-def get_email_invite_by_digest(token_digest: str) -> dict | None:
+def get_email_invite_by_digest(token_digest: str, *, include_accepted: bool = False) -> dict | None:
+    statuses = "('pending', 'failed', 'accepted')" if include_accepted else "('pending', 'failed')"
     with connect() as conn:
         _expire_email_invites(conn, token_digest=token_digest)
         row = conn.execute(
-            """
+            f"""
             SELECT * FROM email_invites
-            WHERE token_digest = ? AND status IN ('pending', 'failed')
+            WHERE token_digest = ? AND status IN {statuses}
             """,
             (token_digest,),
         ).fetchone()
     return _email_invite_from_row(row) if row is not None else None
+
+
+def get_list_name(list_id: str) -> str | None:
+    with connect() as conn:
+        row = conn.execute("SELECT name FROM lists WHERE id = ?", (list_id,)).fetchone()
+    return row["name"] if row is not None else None
 
 
 def rotate_email_invite(
