@@ -1626,9 +1626,11 @@ def patch_item(item_id: str, body: ItemUpdate, user: dict = Depends(current_user
         new_url = (body.url or "").strip()
         if len(new_url) > 2000:
             raise HTTPException(400, "Esse link é longo demais.")
-        ensure_public_url(new_url)
         if new_url == current["url"]:
+            # Same link as before: nothing to look up, so editing a name or note never depends on DNS.
             new_url = None
+        else:
+            ensure_public_url(new_url)
     if "name" in sent:
         changes["name"] = _clean_name(body.name or "")
     if new_url is None and "image_url" in sent:

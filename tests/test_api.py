@@ -1635,3 +1635,38 @@ def test_display_name_is_current_on_members_and_items(client, monkeypatch):
     item = next(entry for entry in loaded["items"] if entry["id"] == item_id)
     assert item["added_by_label"] == "César Willemberg"
     assert item["reserved_label"] == "César Willemberg"
+
+def test_editing_an_item_does_not_look_up_an_unchanged_link(client, monkeypatch):
+    """A store that is down (or a host that no longer resolves) must not block editing a name or note."""
+    monkeypatch.setattr("app.main.extract_product", lambda url: _ok(url))
+    monkeypatch.setattr("app.main.ensure_public_url", lambda url: url)
+    headers, _user = _auth(client, "editar@example.com")
+    list_id = client.get("/api/lists", headers=headers).json()["lists"][0]["id"]
+    created = client.post(
+        f"/api/lists/{list_id}/items",
+        json={"name": "Cafeteira", "url": "https://loja.example/cafeteira"},
+        headers=headers,
+    )
+    item_id = created.json()["id"]
+
+    def unreachable(url):
+        raise ValueError("Não encontramos esse endereço. Confira o link.")
+
+    monkeypatch.setattr("app.main.ensure_public_url", unreachable)
+
+    same_link = client.patch(
+        f"/api/items/{item_id}",
+        json={"url": "https://loja.example/cafeteira", "name": "Cafeteira nova", "note": "Cor preta"},
+        headers=headers,
+    )
+    assert same_link.status_code == 200
+    assert same_link.json()["name"] == "Cafeteira nova"
+    assert same_link.json()["note"] == "Cor preta"
+
+    other_link = client.patch(
+        f"/api/items/{item_id}",
+        json={"url": "https://outra-loja.example/cafeteira"},
+        headers=headers,
+    )
+    assert other_link.status_code == 400
+    assert other_link.json()["detail"] == "Não encontramos esse endereço. Confira o link."
