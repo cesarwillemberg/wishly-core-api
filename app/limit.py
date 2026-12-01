@@ -48,6 +48,7 @@ def _limit_from_env(name: str, default: int) -> int:
 auth_limiter = RateLimiter(_limit_from_env("WISHLY_AUTH_RATE", 20))
 scrape_limiter = RateLimiter(_limit_from_env("WISHLY_SCRAPE_RATE", 30))
 account_limiter = RateLimiter(_limit_from_env("WISHLY_ACCOUNT_RATE", 10))
+invite_limiter = RateLimiter(_limit_from_env("WISHLY_INVITE_RATE", 5))
 
 
 def _client_key(request: Request, bucket: str) -> str:
@@ -68,3 +69,8 @@ def limit_account(request: Request) -> None:
 def limit_scrape(request: Request) -> None:
     if not scrape_limiter.allow(_client_key(request, "scrape")):
         raise HTTPException(429, "Muitas leituras de loja seguidas. Espere um minuto e tente de novo.")
+
+
+def limit_invite(request: Request) -> None:
+    if not invite_limiter.allow(_client_key(request, "invite")):
+        raise HTTPException(429, "Muitos convites por e-mail. Espere um minuto e tente de novo.")

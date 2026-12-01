@@ -1,4 +1,8 @@
+import hashlib
 import sqlite3
+from datetime import datetime, timezone
+
+import pytest
 
 from app.extractor import Extracted
 
@@ -38,6 +42,37 @@ def test_health_reports_sqlite_and_allows_pages_origin(client):
     assert response.status_code == 200
     assert response.json() == {"ok": True, "database": "sqlite"}
     assert response.headers["access-control-allow-origin"] == "https://cesarwillemberg.github.io"
+
+
+def test_invite_response_models_are_exposed_in_openapi():
+    from app.main import app
+
+    schema = app.openapi()
+    components = schema["components"]["schemas"]
+    preview_response = schema["paths"]["/api/invites/{token}/preview"]["get"]["responses"]["200"]
+    assert preview_response["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/InvitePreview"
+    }
+    preview = components["InvitePreview"]["properties"]
+    assert set(preview) == {"kind", "list_id", "list_name", "role", "expires_at"}
+    assert preview["kind"]["enum"] == ["link", "email"]
+    assert preview["expires_at"]["anyOf"] == [{"type": "string"}, {"type": "null"}]
+
+    email_invites = schema["paths"]["/api/lists/{list_id}/email-invites"]
+    creation_response = email_invites["post"]["responses"]["200"]["content"]["application/json"]["schema"]
+    assert {variant["$ref"].rsplit("/", 1)[-1] for variant in creation_response["oneOf"]} == {
+        "EmailInviteMemberResult",
+        "EmailInviteCreatedResult",
+    }
+    invite_schema = components["EmailInvite"]["properties"]
+    assert set(invite_schema) == {"id", "email", "role", "expires_at", "status", "created_at"}
+    assert email_invites["get"]["responses"]["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/EmailInviteListResponse"
+    }
+    resend = schema["paths"]["/api/lists/{list_id}/email-invites/{invite_id}/resend"]["post"]
+    assert resend["responses"]["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/EmailInviteResendResponse"
+    }
 
 
 def test_register_login_and_reject_bad_password(client):
@@ -435,6 +470,264 @@ def test_existing_lists_gain_an_owner_membership(tmp_path, monkeypatch):
     assert row == ("user-1", "owner")
 
 
+def test_email_invites_migration_and_active_uniqueness(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    from app import db as database
+
+    db_file = tmp_path / "email-invites.db"
+    monkeypatch.setenv("WISHLY_DB", str(db_file))
+    monkeypatch.delenv("QUERO_DB", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    root = Path(database.__file__).resolve().parents[1]
+    cfg = Config(str(root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(root / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", database.sqlalchemy_url())
+    command.upgrade(cfg, "009_profile")
+    command.upgrade(cfg, "head")
+
+    raw = sqlite3.connect(db_file)
+    columns = {row[1] for row in raw.execute("PRAGMA table_info(email_invites)")}
+    assert columns == {
+        "id",
+        "list_id",
+        "email",
+        "role",
+        "token_digest",
+        "expires_at",
+        "status",
+        "created_at",
+        "updated_at",
+        "accepted_by",
+        "accepted_at",
+    }
+    indexes = {
+        row[1]: row[2]
+        for row in raw.execute("PRAGMA index_list(email_invites)")
+    }
+    assert indexes["uq_email_invites_list_email_active"] == 1
+    assert indexes["uq_email_invites_token_digest"] == 1
+    active_index = raw.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+        ("uq_email_invites_list_email_active",),
+    ).fetchone()[0]
+    assert "WHERE status IN ('pending', 'failed')" in active_index
+
+    raw.execute(
+        """
+        INSERT INTO email_invites
+            (id, list_id, email, role, token_digest, expires_at, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        ("invite-1", "list-1", "ana@example.com", "editor", "digest-1", "2030-01-01", "pending", "now", "now"),
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        raw.execute(
+            """
+            INSERT INTO email_invites
+                (id, list_id, email, role, token_digest, expires_at, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "invite-2",
+                "list-1",
+                "ana@example.com",
+                "viewer",
+                "digest-2",
+                "2030-01-01",
+                "failed",
+                "now",
+                "now",
+            ),
+        )
+    raw.execute("UPDATE email_invites SET status = 'accepted' WHERE id = ?", ("invite-1",))
+    raw.execute(
+        """
+        INSERT INTO email_invites
+            (id, list_id, email, role, token_digest, expires_at, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        ("invite-2", "list-1", "ana@example.com", "viewer", "digest-2", "2030-01-01", "pending", "now", "now"),
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        raw.execute(
+            """
+            INSERT INTO email_invites
+                (id, list_id, email, role, token_digest, expires_at, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "invite-3",
+                "list-2",
+                "bia@example.com",
+                "viewer",
+                "digest-2",
+                "2030-01-01",
+                "pending",
+                "now",
+                "now",
+            ),
+        )
+    raw.rollback()
+    raw.close()
+
+
+def test_db_email_invite_rotation_and_status_transitions(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    from app import db as database
+
+    monkeypatch.setenv("WISHLY_DB", str(tmp_path / "email-invite-ops.db"))
+    monkeypatch.delenv("QUERO_DB", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    database.migrate()
+
+    owner = database.register_user("owner@example.com", "hash")
+    invitee = database.register_user("invitee@example.com", "hash")
+    other_user = database.register_user("other@example.com", "hash")
+    list_id = database.lists_for_user(owner["id"])[0]["id"]
+    future = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+    past = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+
+    created = database.upsert_email_invite(list_id, "invitee@example.com", "editor", "digest-1", future)
+    assert created["email"] == "invitee@example.com"
+    assert "token_digest" not in created
+    with database.connect() as conn:
+        stored = conn.execute("SELECT token_digest FROM email_invites WHERE id = ?", (created["id"],)).fetchone()
+        assert stored["token_digest"] == "digest-1"
+
+    rotated = database.upsert_email_invite(
+        list_id, "invitee@example.com", "viewer", "digest-2", future
+    )
+    assert rotated["id"] == created["id"]
+    assert rotated["role"] == "viewer"
+    assert database.get_email_invite_by_digest("digest-1") is None
+    assert database.get_email_invite_by_digest("digest-2")["id"] == created["id"]
+    assert "token_digest" not in database.list_email_invites(list_id)[0]
+    rotated_again = database.rotate_email_invite(
+        list_id, created["id"], "digest-rotation", future
+    )
+    assert rotated_again["id"] == created["id"]
+    assert database.get_email_invite_by_digest("digest-2") is None
+    assert database.get_email_invite_by_digest("digest-rotation")["id"] == created["id"]
+
+    with database.connect() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) AS n FROM email_invites WHERE list_id = ? AND email = ?",
+            (list_id, "invitee@example.com"),
+        ).fetchone()["n"] == 1
+
+    unregistered = database.upsert_email_invite(
+        list_id, "unregistered@example.com", "editor", "digest-unregistered", future
+    )
+    with pytest.raises(ValueError):
+        database.set_email_invite_status(
+            unregistered["id"], "accepted", accepted_by=other_user["id"]
+        )
+    with pytest.raises(ValueError):
+        database.set_email_invite_status(unregistered["id"], "not-a-status")
+    assert database.get_email_invite_by_digest("digest-unregistered")["status"] == "pending"
+    assert all(member["user_id"] != other_user["id"] for member in database.list_members(list_id))
+
+    assert database.accept_email_invite(created["id"], invitee["id"]) is True
+    assert database.accept_email_invite(created["id"], invitee["id"]) is True
+    assert database.accept_email_invite(created["id"], other_user["id"]) is False
+    assert database.list_members(list_id)[-1]["user_id"] == invitee["id"]
+    with database.connect() as conn:
+        accepted = conn.execute(
+            "SELECT status, accepted_by, accepted_at FROM email_invites WHERE id = ?",
+            (created["id"],),
+        ).fetchone()
+        assert accepted["status"] == "accepted"
+        assert accepted["accepted_by"] == invitee["id"]
+        assert accepted["accepted_at"]
+
+    cancelled = database.upsert_email_invite(list_id, "cancel@example.com", "editor", "digest-3", future)
+    assert database.set_email_invite_status(cancelled["id"], "failed") is True
+    assert database.cancel_pending_email_invite(list_id, "cancel@example.com") is True
+    assert database.cancel_pending_email_invite(list_id, "cancel@example.com") is False
+    assert database.set_email_invite_status(cancelled["id"], "pending") is False
+    replacement = database.upsert_email_invite(list_id, "cancel@example.com", "viewer", "digest-4", future)
+    assert replacement["id"] != cancelled["id"]
+
+    with database.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO email_invites
+                (id, list_id, email, role, token_digest, expires_at, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "expiring-invite",
+                list_id,
+                "expire@example.com",
+                "editor",
+                "digest-5",
+                past,
+                "pending",
+                past,
+                past,
+            ),
+        )
+    expiring = database.upsert_email_invite(list_id, "expire@example.com", "viewer", "digest-6", future)
+    assert expiring["id"] != "expiring-invite"
+    assert database.get_email_invite_by_digest("digest-5") is None
+    with database.connect() as conn:
+        assert conn.execute(
+            "SELECT status FROM email_invites WHERE id = ?", ("expiring-invite",)
+        ).fetchone()["status"] == "expired"
+    assert database.accept_email_invite(expiring["id"], other_user["id"]) is False
+    assert database.get_email_invite_by_digest("digest-6") is not None
+
+    with database.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO email_invites
+                (id, list_id, email, role, token_digest, expires_at, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "expired-on-list",
+                list_id,
+                "listed-expired@example.com",
+                "viewer",
+                "digest-7",
+                past,
+                "pending",
+                past,
+                past,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO email_invites
+                (id, list_id, email, role, token_digest, expires_at, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "expired-on-accept",
+                list_id,
+                "invitee@example.com",
+                "viewer",
+                "digest-8",
+                past,
+                "pending",
+                past,
+                past,
+            ),
+        )
+    assert database.accept_email_invite("expired-on-accept", invitee["id"]) is False
+    with database.connect() as conn:
+        assert conn.execute(
+            "SELECT status FROM email_invites WHERE id = ?", ("expired-on-accept",)
+        ).fetchone()["status"] == "expired"
+    listed_invites = database.list_email_invites(list_id)
+    assert next(invite for invite in listed_invites if invite["id"] == "expired-on-list")["status"] == "expired"
+
+
 def test_collaboration_roles_invites_and_viewer_cannot_write(client, monkeypatch):
     monkeypatch.setattr("app.main.extract_product", lambda url: _ok(url))
     ana, _ana = _auth(client, "ana@example.com")
@@ -582,6 +875,261 @@ def test_collaboration_roles_invites_and_viewer_cannot_write(client, monkeypatch
     assert client.post(f"/api/lists/{list_id}/leave", headers=bia).status_code == 204
     assert client.get(f"/api/lists/{list_id}/items", headers=bia).status_code == 404
     assert client.get(f"/api/lists/{list_id}/items", headers=ana).status_code == 200
+
+
+def test_email_invite_existing_account_and_normalized_duplicate(client):
+    from app import db
+
+    ana, ana_user = _auth(client, "ana@example.com")
+    bia, bia_user = _auth(client, "bia@example.com")
+    list_id = client.get("/api/lists", headers=ana).json()["lists"][0]["id"]
+
+    pending = db.upsert_email_invite(
+        list_id,
+        "bia@example.com",
+        "viewer",
+        "old-token-digest",
+        "2099-01-01T00:00:00+00:00",
+    )
+    assert pending["status"] == "pending"
+    added = client.post(
+        f"/api/lists/{list_id}/email-invites",
+        json={"email": "  BIA@Example.com  ", "role": "editor"},
+        headers=ana,
+    )
+    assert added.status_code == 200
+    assert added.json()["kind"] == "member"
+    assert {member["email"]: member["role"] for member in added.json()["members"]}["bia@example.com"] == "editor"
+    assert db.list_email_invites(list_id)[0]["status"] == "cancelled"
+    assert db.get_email_invite_by_digest("old-token-digest") is None
+
+    duplicate = client.post(
+        f"/api/lists/{list_id}/members",
+        json={"email": " BIA@example.COM ", "role": "viewer"},
+        headers=ana,
+    )
+    assert duplicate.status_code == 200
+    assert {member["email"]: member["role"] for member in duplicate.json()["members"]}["bia@example.com"] == "viewer"
+    assert len([member for member in db.list_members(list_id) if member["user_id"] == bia_user["id"]]) == 1
+    assert client.get(f"/api/lists/{list_id}/email-invites", headers=bia).status_code == 403
+
+    assert client.post(
+        f"/api/lists/{list_id}/email-invites",
+        json={"email": ana_user["email"], "role": "viewer"},
+        headers=ana,
+    ).status_code == 400
+    assert client.post(
+        f"/api/lists/{list_id}/email-invites",
+        json={"email": "unknown@example.com", "role": "owner"},
+        headers=ana,
+    ).status_code == 400
+
+
+def test_email_invite_lifecycle_and_email_bound_acceptance(client, monkeypatch):
+    import httpx
+
+    from app import db
+
+    sent = []
+
+    def fake_post(url, *, headers, json, timeout):
+        sent.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+        return httpx.Response(200, json={"id": "resend-message-id"})
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setenv("RESEND_API_KEY", "test-resend-key")
+    monkeypatch.setenv("WISHLY_EMAIL_FROM", "Wishly <convites@example.com>")
+    monkeypatch.setenv("PUBLIC_WEB_BASE", "https://wishly.example")
+    ana, _ana_user = _auth(client, "ana@example.com")
+    bia, bia_user = _auth(client, "bia@example.com")
+    caio, _caio_user = _auth(client, "caio@example.com")
+    list_id = client.get("/api/lists", headers=ana).json()["lists"][0]["id"]
+
+    created = client.post(
+        f"/api/lists/{list_id}/email-invites",
+        json={"email": " dina@example.com ", "role": "editor"},
+        headers=ana,
+    )
+    assert created.status_code == 200
+    assert created.json()["kind"] == "invite"
+    invite = created.json()["invite"]
+    assert set(invite) == {"id", "email", "role", "expires_at", "status", "created_at"}
+    assert invite["email"] == "dina@example.com"
+    assert invite["role"] == "editor"
+    assert invite["status"] == "pending"
+    assert len(sent) == 1
+    message = sent[0]["json"]
+    assert message["to"] == ["dina@example.com"]
+    assert "Natal" in message["text"] or "lista" in message["text"].lower()
+    assert "sete dias" in message["text"]
+    assert "editor" in message["text"]
+    assert "https://wishly.example/c/" in message["text"]
+    token = message["text"].split("https://wishly.example/c/", 1)[1].split()[0]
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    with db.connect() as conn:
+        stored = conn.execute("SELECT token_digest FROM email_invites WHERE id = ?", (invite["id"],)).fetchone()
+    assert stored["token_digest"] == digest
+    assert token not in str(invite)
+    assert "token_digest" not in created.text
+
+    preview = client.get(f"/api/invites/{token}/preview")
+    assert preview.status_code == 200
+    assert preview.json()["kind"] == "email"
+    assert preview.json()["list_id"] == list_id
+    assert preview.json()["role"] == "editor"
+    assert "email" not in preview.json()
+    assert "list_name" in preview.json()
+    assert preview.json()["expires_at"] == invite["expires_at"]
+
+    wrong_user = client.post(f"/api/invites/{token}/accept", headers=caio)
+    assert wrong_user.status_code == 403
+    assert db.get_email_invite_by_digest(digest)["status"] == "pending"
+    dina, dina_user = _auth(client, "dina@example.com")
+    accepted = client.post(f"/api/invites/{token}/accept", headers=dina)
+    assert accepted.status_code == 200
+    assert accepted.json()["role"] == "editor"
+    repeated = client.post(f"/api/invites/{token}/accept", headers=dina)
+    assert repeated.status_code == 200
+    assert db.get_list_for_member(list_id, dina_user["id"])["role"] == "editor"
+    assert client.get(f"/api/invites/{token}/preview").status_code == 404
+
+    generic = client.post(f"/api/lists/{list_id}/invites/viewer", headers=ana).json()
+    generic_code = generic["invite_viewer_url"].rstrip("/").split("/")[-1]
+    generic_preview = client.get(f"/api/invites/{generic_code}/preview")
+    assert generic_preview.status_code == 200
+    assert generic_preview.json()["kind"] == "link"
+    assert generic_preview.json()["expires_at"] is None
+    assert client.get(f"/api/invites/{generic_code}", headers=bia).status_code == 200
+
+    cancelled = client.post(
+        f"/api/lists/{list_id}/email-invites",
+        json={"email": "cancel@example.com", "role": "viewer"},
+        headers=ana,
+    ).json()["invite"]
+    cancelled_token = sent[-1]["json"]["text"].split("https://wishly.example/c/", 1)[1].split()[0]
+    assert client.delete(
+        f"/api/lists/{list_id}/email-invites/{cancelled['id']}",
+        headers=ana,
+    ).status_code == 204
+    assert client.post(f"/api/invites/{cancelled_token}/accept", headers=caio).status_code == 404
+
+    replaced = client.post(
+        f"/api/lists/{list_id}/email-invites",
+        json={"email": "replace@example.com", "role": "viewer"},
+        headers=ana,
+    ).json()["invite"]
+    old_token = sent[-1]["json"]["text"].split("https://wishly.example/c/", 1)[1].split()[0]
+    resent = client.post(
+        f"/api/lists/{list_id}/email-invites/{replaced['id']}/resend",
+        headers=ana,
+    )
+    assert resent.status_code == 200
+    new_token = sent[-1]["json"]["text"].split("https://wishly.example/c/", 1)[1].split()[0]
+    assert new_token != old_token
+    assert client.post(f"/api/invites/{old_token}/accept", headers=caio).status_code == 404
+    assert client.get(f"/api/invites/{new_token}/preview").status_code == 200
+
+    expired_token = "expired-token"
+    expired = db.upsert_email_invite(
+        list_id,
+        "expired@example.com",
+        "viewer",
+        hashlib.sha256(expired_token.encode()).hexdigest(),
+        "2000-01-01T00:00:00+00:00",
+    )
+    assert client.get(f"/api/invites/{expired_token}/preview").status_code == 404
+    assert client.post(f"/api/invites/{expired_token}/accept", headers=caio).status_code == 404
+    assert db.get_email_invite_by_digest(hashlib.sha256(expired_token.encode()).hexdigest()) is None
+    assert expired["status"] == "expired"
+
+    listing = client.get(f"/api/lists/{list_id}/email-invites", headers=ana)
+    assert listing.status_code == 200
+    assert all(invite["status"] in {"pending", "failed"} for invite in listing.json()["invites"])
+    assert all("token_digest" not in invite for invite in listing.json()["invites"])
+
+
+def test_email_invite_delivery_failure_is_recoverable_and_rate_limited(client, monkeypatch, caplog):
+    import httpx
+
+    from app import db
+    from app.limit import invite_limiter
+
+    invite_limiter.limit = 5
+    invite_limiter.reset()
+    monkeypatch.setenv("RESEND_API_KEY", "test-resend-key")
+    monkeypatch.setenv("WISHLY_EMAIL_FROM", "Wishly <convites@example.com>")
+    monkeypatch.setenv("PUBLIC_WEB_BASE", "https://wishly.example")
+    ana, _ana_user = _auth(client, "ana@example.com")
+    list_id = client.get("/api/lists", headers=ana).json()["lists"][0]["id"]
+
+    failed_messages = []
+
+    def failing_post(url, *, headers, json, timeout):
+        failed_messages.append(json)
+        return httpx.Response(503, json={"message": "provider-secret-response"})
+
+    monkeypatch.setattr(httpx, "post", failing_post)
+    with caplog.at_level("INFO"):
+        failed = client.post(
+            f"/api/lists/{list_id}/email-invites",
+            json={"email": "failure@example.com", "role": "viewer"},
+            headers=ana,
+        )
+    assert failed.status_code == 502
+    assert failed.json()["detail"] == "Não foi possível enviar o convite por e-mail. Tente novamente."
+    failed_token = failed_messages[0]["text"].split("https://wishly.example/c/", 1)[1].split()[0]
+    listed = client.get(f"/api/lists/{list_id}/email-invites", headers=ana).json()["invites"]
+    invite = next(item for item in listed if item["email"] == "failure@example.com")
+    assert invite["status"] == "failed"
+    assert "token_digest" not in invite
+    with db.connect() as conn:
+        old_digest = conn.execute(
+            "SELECT token_digest FROM email_invites WHERE id = ?", (invite["id"],)
+        ).fetchone()["token_digest"]
+    assert "failure@example.com" not in caplog.text
+    assert "provider-secret-response" not in caplog.text
+    assert old_digest not in caplog.text
+    assert failed_token not in caplog.text
+    assert f"https://wishly.example/c/{failed_token}" not in caplog.text
+
+    sent = []
+
+    def successful_post(url, *, headers, json, timeout):
+        sent.append(json)
+        return httpx.Response(200, json={"id": "resend-message-id"})
+
+    monkeypatch.setattr(httpx, "post", successful_post)
+    resent = client.post(f"/api/lists/{list_id}/email-invites/{invite['id']}/resend", headers=ana)
+    assert resent.status_code == 200
+    assert resent.json()["invite"]["status"] == "pending"
+    assert sent
+    with db.connect() as conn:
+        new_digest = conn.execute(
+            "SELECT token_digest FROM email_invites WHERE id = ?", (invite["id"],)
+        ).fetchone()["token_digest"]
+    assert new_digest != old_digest
+    assert db.get_email_invite_by_digest(old_digest) is None
+    assert client.delete(f"/api/lists/{list_id}/email-invites/{invite['id']}", headers=ana).status_code == 204
+    assert next(item for item in db.list_email_invites(list_id) if item["id"] == invite["id"])["status"] == "cancelled"
+
+    invite_limiter.limit = 1
+    invite_limiter.reset()
+    try:
+        first = client.post(
+            f"/api/lists/{list_id}/email-invites",
+            json={"email": "first@example.com", "role": "viewer"},
+            headers=ana,
+        )
+        blocked = client.post(
+            f"/api/lists/{list_id}/email-invites",
+            json={"email": "second@example.com", "role": "viewer"},
+            headers=ana,
+        )
+        assert first.status_code == 200
+        assert blocked.status_code == 429
+    finally:
+        invite_limiter.limit = 5
+        invite_limiter.reset()
 
 
 def test_changing_the_link_replaces_store_and_price(client, monkeypatch):

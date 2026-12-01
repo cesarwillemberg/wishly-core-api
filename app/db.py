@@ -1175,6 +1175,260 @@ def remove_member(list_id: str, user_id: str) -> bool:
         return cursor.rowcount > 0
 
 
+_EMAIL_INVITE_STATUSES = {"pending", "failed", "cancelled", "expired"}
+_ACTIVE_EMAIL_INVITE_STATUSES = ("pending", "failed")
+
+
+def _normalize_invite_expiry(expires_at: str) -> str:
+    parsed = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat()
+
+
+def _email_invite_from_row(row) -> dict:
+    return {
+        "id": row["id"],
+        "list_id": row["list_id"],
+        "email": row["email"],
+        "role": row["role"],
+        "expires_at": row["expires_at"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "accepted_by": row["accepted_by"],
+        "accepted_at": row["accepted_at"],
+    }
+
+
+def _expire_email_invites(
+    conn: _Conn,
+    *,
+    list_id: str | None = None,
+    email: str | None = None,
+    invite_id: str | None = None,
+    token_digest: str | None = None,
+) -> None:
+    where = ["status IN ('pending', 'failed')", "expires_at <= ?"]
+    params: list[str] = [utc_now()]
+    if list_id is not None:
+        where.append("list_id = ?")
+        params.append(list_id)
+    if email is not None:
+        where.append("email = ?")
+        params.append(email)
+    if invite_id is not None:
+        where.append("id = ?")
+        params.append(invite_id)
+    if token_digest is not None:
+        where.append("token_digest = ?")
+        params.append(token_digest)
+    conn.execute(
+        f"UPDATE email_invites SET status = 'expired', updated_at = ? WHERE {' AND '.join(where)}",
+        (utc_now(), *params),
+    )
+
+
+def upsert_email_invite(
+    list_id: str,
+    email: str,
+    role: str,
+    token_digest: str,
+    expires_at: str,
+) -> dict:
+    if role not in {"editor", "viewer"}:
+        raise ValueError("Escolha Pode editar ou Só pode ver.")
+    if not email:
+        raise ValueError("Informe um e-mail válido.")
+    expiry = _normalize_invite_expiry(expires_at)
+    now = utc_now()
+    status = "pending" if expiry > now else "expired"
+    with connect() as conn:
+        _expire_email_invites(conn, list_id=list_id, email=email)
+        existing = conn.execute(
+            """
+            SELECT id FROM email_invites
+            WHERE list_id = ? AND email = ? AND status IN ('pending', 'failed')
+            """,
+            (list_id, email),
+        ).fetchone()
+        if existing is None:
+            invite_id = str(uuid4())
+            conn.execute(
+                """
+                INSERT INTO email_invites
+                    (id, list_id, email, role, token_digest, expires_at, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (invite_id, list_id, email, role, token_digest, expiry, status, now, now),
+            )
+        else:
+            invite_id = existing["id"]
+            conn.execute(
+                """
+                UPDATE email_invites
+                SET role = ?, token_digest = ?, expires_at = ?, status = ?,
+                    updated_at = ?, accepted_by = NULL, accepted_at = NULL
+                WHERE id = ?
+                """,
+                (role, token_digest, expiry, status, now, invite_id),
+            )
+        row = conn.execute("SELECT * FROM email_invites WHERE id = ?", (invite_id,)).fetchone()
+    return _email_invite_from_row(row)
+
+
+def list_email_invites(list_id: str) -> list[dict]:
+    with connect() as conn:
+        _expire_email_invites(conn, list_id=list_id)
+        rows = conn.execute(
+            "SELECT * FROM email_invites WHERE list_id = ? ORDER BY created_at DESC, id",
+            (list_id,),
+        ).fetchall()
+    return [_email_invite_from_row(row) for row in rows]
+
+
+def get_email_invite_by_digest(token_digest: str, *, include_accepted: bool = False) -> dict | None:
+    statuses = "('pending', 'failed', 'accepted')" if include_accepted else "('pending', 'failed')"
+    with connect() as conn:
+        _expire_email_invites(conn, token_digest=token_digest)
+        row = conn.execute(
+            f"""
+            SELECT * FROM email_invites
+            WHERE token_digest = ? AND status IN {statuses}
+            """,
+            (token_digest,),
+        ).fetchone()
+    return _email_invite_from_row(row) if row is not None else None
+
+
+def get_list_name(list_id: str) -> str | None:
+    with connect() as conn:
+        row = conn.execute("SELECT name FROM lists WHERE id = ?", (list_id,)).fetchone()
+    return row["name"] if row is not None else None
+
+
+def rotate_email_invite(
+    list_id: str,
+    invite_id: str,
+    token_digest: str,
+    expires_at: str,
+) -> dict | None:
+    expiry = _normalize_invite_expiry(expires_at)
+    now = utc_now()
+    status = "pending" if expiry > now else "expired"
+    with connect() as conn:
+        _expire_email_invites(conn, list_id=list_id, invite_id=invite_id)
+        cursor = conn.execute(
+            """
+            UPDATE email_invites
+            SET token_digest = ?, expires_at = ?, status = ?, updated_at = ?
+            WHERE id = ? AND list_id = ? AND status IN ('pending', 'failed')
+            """,
+            (token_digest, expiry, status, now, invite_id, list_id),
+        )
+        if cursor.rowcount == 0:
+            return None
+        row = conn.execute("SELECT * FROM email_invites WHERE id = ?", (invite_id,)).fetchone()
+    return _email_invite_from_row(row)
+
+
+def cancel_pending_email_invite(list_id: str, email: str) -> bool:
+    now = utc_now()
+    with connect() as conn:
+        _expire_email_invites(conn, list_id=list_id, email=email)
+        cursor = conn.execute(
+            """
+            UPDATE email_invites
+            SET status = 'cancelled', updated_at = ?
+            WHERE list_id = ? AND email = ? AND status IN ('pending', 'failed')
+            """,
+            (now, list_id, email),
+        )
+        return cursor.rowcount > 0
+
+
+def set_email_invite_status(
+    invite_id: str,
+    status: str,
+    *,
+    accepted_by: str | None = None,
+) -> bool:
+    if status not in _EMAIL_INVITE_STATUSES:
+        raise ValueError("Estado de convite inválido.")
+    now = utc_now()
+    with connect() as conn:
+        _expire_email_invites(conn, invite_id=invite_id)
+        cursor = conn.execute(
+            """
+            UPDATE email_invites
+            SET status = ?, updated_at = ?,
+                accepted_by = ?, accepted_at = ?
+            WHERE id = ? AND status IN ('pending', 'failed')
+            """,
+            (
+                status,
+                now,
+                accepted_by if status == "accepted" else None,
+                now if status == "accepted" else None,
+                invite_id,
+            ),
+        )
+        return cursor.rowcount > 0
+
+
+def accept_email_invite(invite_id: str, user_id: str) -> bool:
+    now = utc_now()
+    with connect() as conn:
+        _expire_email_invites(conn, invite_id=invite_id)
+        lock_clause = " FOR UPDATE" if conn._postgres else ""
+        invite = conn.execute(
+            f"SELECT * FROM email_invites WHERE id = ?{lock_clause}",
+            (invite_id,),
+        ).fetchone()
+        if invite is None:
+            return False
+        if invite["status"] == "accepted":
+            return invite["accepted_by"] == user_id
+        if invite["status"] not in _ACTIVE_EMAIL_INVITE_STATUSES:
+            return False
+
+        user = conn.execute("SELECT email FROM users WHERE id = ?", (user_id,)).fetchone()
+        if user is None or user["email"] != invite["email"]:
+            return False
+        if invite["role"] not in {"editor", "viewer"}:
+            return False
+
+        updated = conn.execute(
+            """
+            UPDATE email_invites
+            SET status = 'accepted', accepted_by = ?, accepted_at = ?, updated_at = ?
+            WHERE id = ? AND status IN ('pending', 'failed') AND expires_at > ?
+            """,
+            (user_id, now, now, invite_id, now),
+        )
+        if updated.rowcount == 0:
+            return False
+
+        membership = conn.execute(
+            "SELECT id, role FROM list_members WHERE list_id = ? AND user_id = ?",
+            (invite["list_id"], user_id),
+        ).fetchone()
+        if membership is None:
+            conn.execute(
+                """
+                INSERT INTO list_members (id, list_id, user_id, role, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (str(uuid4()), invite["list_id"], user_id, invite["role"], now),
+            )
+        elif membership["role"] != "owner":
+            conn.execute(
+                "UPDATE list_members SET role = ? WHERE id = ?",
+                (invite["role"], membership["id"]),
+            )
+    return True
+
+
 def invite_code_taken(code: str) -> bool:
     with connect() as conn:
         row = conn.execute(

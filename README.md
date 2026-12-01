@@ -34,7 +34,10 @@ export JWT_SECRET=dev-only-change-me-please
 | `IOS_APP_ID` | `TEAMID.com.wishly.app` | Apple team id plus bundle id for `apple-app-site-association`. Replace `TEAMID` |
 | `CORS_ORIGINS` | `https://cesarwillemberg.github.io` | Comma-separated browser origins. Localhost is always allowed |
 | `WISHLY_AUTH_RATE` | `20` | Logins and sign-ups allowed per IP each minute. `0` turns the limit off |
+| `WISHLY_INVITE_RATE` | `5` | Email invitations and resends allowed per IP each minute. `0` turns the limit off |
 | `WISHLY_SCRAPE_RATE` | `30` | Product reads allowed per IP each minute |
+| `RESEND_API_KEY` | unset | Resend API key used to deliver invitation and price-alert email |
+| `WISHLY_EMAIL_FROM` | unset | Verified sender address used for email delivery |
 | `WISHLY_DB_POOL_MIN` | `1` | Postgres pool size. Ignored for SQLite |
 | `WISHLY_DB_POOL_MAX` | `6` | Postgres pool size. A Neon `-pooler` host in `DATABASE_URL` is used as-is; prepared statements stay off so transaction-mode pooling works |
 | `WISHLY_MIGRATE` | `1` | `0` skips `alembic upgrade` on startup. Leave it on unless the Render pre-deploy command runs the upgrade |
@@ -57,9 +60,9 @@ Postgres uses a small `psycopg_pool` (1–6 connections, TCP keepalives, a check
 - `POST /api/auth/register` and `POST /api/auth/login` — `{ "email", "password" }` returns a JWT (30 days). Send `Authorization: Bearer …`
 - `GET /api/auth/me`
 - `GET/POST /api/lists`, `PATCH/DELETE /api/lists/{id}` — a list is visible to its owner, editors (“Pode editar”) and viewers (“Só pode ver”). Editors change items and categories. Viewers can read and reserve. Only the owner renames, deletes, shares, or invites. Existing lists keep their owner when Alembic runs.
-- `POST /api/lists/{id}/members` with `{ "email", "role": "editor" | "viewer" }` adds an account that already exists. Otherwise the response asks the owner to send the invite link. No email is sent.
+- `POST /api/lists/{id}/members` with `{ "email", "role": "editor" | "viewer" }` adds an account that already exists. `POST /api/lists/{id}/email-invites` adds existing accounts immediately or emails a seven-day, address-bound invite to new addresses. Owners can list pending/failed invitations, resend (rotating the token), and cancel them at `/api/lists/{id}/email-invites`. Delivery requires `RESEND_API_KEY` and `WISHLY_EMAIL_FROM`; provider failures return `502` and leave a retryable failed invitation.
 - `PATCH/DELETE /api/lists/{id}/members/{user_id}` changes a role or removes someone. `POST /api/lists/{id}/leave` is how an editor or viewer leaves.
-- `POST /api/lists/{id}/invites/{role}`, `POST …/regenerate`, `DELETE …/{role}` manage two invite links. `GET /c/{code}` is the preview page. `POST /api/invites/{code}/accept` joins after login.
+- `POST /api/lists/{id}/invites/{role}`, `POST …/regenerate`, `DELETE …/{role}` manage two invite links. `GET /api/invites/{code}/preview` publicly previews either an invite link or email invite without exposing its recipient; `POST /api/invites/{code}/accept` joins after login and checks the account email for individual invitations. The existing authenticated `GET /api/invites/{code}` link preview remains supported.
 - `POST /api/lists/{id}/share`, `POST …/share/regenerate`, `DELETE …/share`
 - `GET /api/share/{token}` — public read-only list. `POST/DELETE …/items/{id}/reservation` marks “Já comprei”
 - `GET/POST /api/lists/{id}/items`, plus `PATCH /api/items/{id}` (`purchased` marks it bought), refresh, delete, and the image proxy. A new item and a refresh answer immediately with `"status": "pending"`; the photo and price arrive on a later read. `totals` is what is still to buy. `purchased_totals` is what is already bought. Viewers and the public link can see that flag and cannot change it.
