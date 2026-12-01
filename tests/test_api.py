@@ -44,6 +44,37 @@ def test_health_reports_sqlite_and_allows_pages_origin(client):
     assert response.headers["access-control-allow-origin"] == "https://cesarwillemberg.github.io"
 
 
+def test_invite_response_models_are_exposed_in_openapi():
+    from app.main import app
+
+    schema = app.openapi()
+    components = schema["components"]["schemas"]
+    preview_response = schema["paths"]["/api/invites/{token}/preview"]["get"]["responses"]["200"]
+    assert preview_response["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/InvitePreview"
+    }
+    preview = components["InvitePreview"]["properties"]
+    assert set(preview) == {"kind", "list_id", "list_name", "role", "expires_at"}
+    assert preview["kind"]["enum"] == ["link", "email"]
+    assert preview["expires_at"]["anyOf"] == [{"type": "string"}, {"type": "null"}]
+
+    email_invites = schema["paths"]["/api/lists/{list_id}/email-invites"]
+    creation_response = email_invites["post"]["responses"]["200"]["content"]["application/json"]["schema"]
+    assert {variant["$ref"].rsplit("/", 1)[-1] for variant in creation_response["oneOf"]} == {
+        "EmailInviteMemberResult",
+        "EmailInviteCreatedResult",
+    }
+    invite_schema = components["EmailInvite"]["properties"]
+    assert set(invite_schema) == {"id", "email", "role", "expires_at", "status", "created_at"}
+    assert email_invites["get"]["responses"]["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/EmailInviteListResponse"
+    }
+    resend = schema["paths"]["/api/lists/{list_id}/email-invites/{invite_id}/resend"]["post"]
+    assert resend["responses"]["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/EmailInviteResendResponse"
+    }
+
+
 def test_register_login_and_reject_bad_password(client):
     headers, user = _auth(client)
     assert user["email"] == "ana@example.com"

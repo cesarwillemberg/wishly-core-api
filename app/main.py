@@ -17,12 +17,13 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
+from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import Request
 
 from app import db
@@ -143,6 +144,57 @@ class MemberBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
     email: str
     role: str
+
+
+class InviteMember(BaseModel):
+    user_id: str
+    email: str
+    label: str
+    initials: str
+    role: Literal["owner", "editor", "viewer"]
+    has_avatar: bool
+    avatar_at: str | None
+
+
+class EmailInvite(BaseModel):
+    id: str
+    email: str
+    role: Literal["editor", "viewer"]
+    expires_at: str
+    status: Literal["pending", "failed"]
+    created_at: str
+
+
+class EmailInviteMemberResult(BaseModel):
+    kind: Literal["member"]
+    members: list[InviteMember]
+
+
+class EmailInviteCreatedResult(BaseModel):
+    kind: Literal["invite"]
+    invite: EmailInvite
+
+
+EmailInviteCreationResponse = Annotated[
+    EmailInviteMemberResult | EmailInviteCreatedResult,
+    Field(discriminator="kind"),
+]
+
+
+class EmailInviteListResponse(BaseModel):
+    invites: list[EmailInvite]
+
+
+class EmailInviteResendResponse(BaseModel):
+    invite: EmailInvite
+
+
+class InvitePreview(BaseModel):
+    kind: Literal["link", "email"]
+    list_id: str
+    list_name: str
+    role: Literal["editor", "viewer"]
+    expires_at: str | None
 
 
 class RoleBody(BaseModel):
@@ -1229,7 +1281,7 @@ def preview_invite(code: str, user: dict = Depends(current_user)):
     return {"list_id": found["id"], "name": found["name"], "role": found["invite_role"]}
 
 
-@app.get("/api/invites/{token}/preview")
+@app.get("/api/invites/{token}/preview", response_model=InvitePreview)
 def preview_any_invite(token: str):
     digest = hashlib.sha256(token.encode()).hexdigest()
     email_invite = db.get_email_invite_by_digest(digest)
@@ -1305,7 +1357,7 @@ def invite_member(list_id: str, body: MemberBody, user: dict = Depends(current_u
     return {"members": db.list_members(list_id)}
 
 
-@app.post("/api/lists/{list_id}/email-invites")
+@app.post("/api/lists/{list_id}/email-invites", response_model=EmailInviteCreationResponse)
 def invite_member_by_email(
     list_id: str,
     body: MemberBody,
@@ -1337,7 +1389,7 @@ def invite_member_by_email(
     return {"kind": "invite", "invite": _email_invite_public(invite)}
 
 
-@app.get("/api/lists/{list_id}/email-invites")
+@app.get("/api/lists/{list_id}/email-invites", response_model=EmailInviteListResponse)
 def list_email_invites(list_id: str, user: dict = Depends(current_user)):
     _access(list_id, user, "owner")
     invites = [
@@ -1348,7 +1400,10 @@ def list_email_invites(list_id: str, user: dict = Depends(current_user)):
     return {"invites": invites}
 
 
-@app.post("/api/lists/{list_id}/email-invites/{invite_id}/resend")
+@app.post(
+    "/api/lists/{list_id}/email-invites/{invite_id}/resend",
+    response_model=EmailInviteResendResponse,
+)
 def resend_email_invite(
     list_id: str,
     invite_id: str,
