@@ -733,7 +733,11 @@ def _apply_scrape(
             extracted, cached = extract_product(url), False
         _record_attempt(url, trigger, extracted, started, item_id=item_id, cached=cached)
         if replace or previous is None:
-            changes = _replace_changes(extracted, url, update_name=update_name) if replace else _fields_from_extraction(extracted, url)
+            changes = (
+                _replace_changes(extracted, url, update_name=update_name)
+                if replace
+                else _fields_from_extraction(extracted, url)
+            )
             if not replace:
                 _apply_scraped_name(changes, extracted, url, update_name=update_name)
         else:
@@ -1182,7 +1186,7 @@ def short_link(code: str, request: Request) -> Response:
 <meta property="og:type" content="website">
 <meta property="og:title" content="{html.escape(title, quote=True)}">
 <meta property="og:description" content="{html.escape(description, quote=True)}">
-<meta property="og:url" content="{html.escape(_short_base(request) + '/s/' + public_id, quote=True)}">
+<meta property="og:url" content="{html.escape(_short_base(request) + "/s/" + public_id, quote=True)}">
 {image_tag}
 <meta http-equiv="refresh" content="0;url={html.escape(target, quote=True)}">
 <script>location.replace({json.dumps(target)});</script>
@@ -1223,7 +1227,7 @@ def invite_link(code: str, request: Request) -> Response:
 <meta property="og:type" content="website">
 <meta property="og:title" content="{html.escape(title, quote=True)}">
 <meta property="og:description" content="{html.escape(description, quote=True)}">
-<meta property="og:url" content="{html.escape(_short_base(request) + '/c/' + code, quote=True)}">
+<meta property="og:url" content="{html.escape(_short_base(request) + "/c/" + code, quote=True)}">
 {image_tag}
 <meta http-equiv="refresh" content="0;url={html.escape(target, quote=True)}">
 <script>location.replace({json.dumps(target)});</script>
@@ -1667,9 +1671,7 @@ def cancel_email_invite(list_id: str, invite_id: str, user: User = Depends(curre
 
 
 @app.patch("/api/lists/{list_id}/members/{member_id}")
-def change_member_role(
-    list_id: str, member_id: str, body: RoleBody, user: User = Depends(current_user)
-) -> JsonObject:
+def change_member_role(list_id: str, member_id: str, body: RoleBody, user: User = Depends(current_user)) -> JsonObject:
     _access(list_id, user, "owner")
     role = _clean_invite_role(body.role)
     if not db.set_member_role(list_id, member_id, role):
@@ -1960,9 +1962,7 @@ def patch_item(item_id: str, body: ItemUpdate, user: User = Depends(current_user
 
 
 @app.post("/api/items/{item_id}/refresh")
-def refresh_item(
-    item_id: str, user: User = Depends(current_user), _: None = Depends(limit_scrape)
-) -> JsonObject:
+def refresh_item(item_id: str, user: User = Depends(current_user), _: None = Depends(limit_scrape)) -> JsonObject:
     current = _require_item(item_id, user)
     pending = db.update_item(item_id, {"status": "pending", "message": "Atualizando a página da loja…"})
     if pending is None:

@@ -1,0 +1,10 @@
+# Install once per clone: pip install -r requirements.txt && pre-commit install
+# Keep the ruff rev in step with ruff in requirements.txt.
+exclude: ^(\.agents/|\.claude/)
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.5
+    hooks:
+      - id: ruff-check
+        args: [--fix, --exit-non-zero-on-fix]
+      - id: ruff-format

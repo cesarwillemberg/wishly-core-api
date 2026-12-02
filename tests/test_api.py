@@ -62,9 +62,7 @@ def test_invite_response_models_are_exposed_in_openapi():
     schema = app.openapi()
     components = schema["components"]["schemas"]
     preview_response = schema["paths"]["/api/invites/{token}/preview"]["get"]["responses"]["200"]
-    assert preview_response["content"]["application/json"]["schema"] == {
-        "$ref": "#/components/schemas/InvitePreview"
-    }
+    assert preview_response["content"]["application/json"]["schema"] == {"$ref": "#/components/schemas/InvitePreview"}
     preview = components["InvitePreview"]["properties"]
     assert set(preview) == {"kind", "list_id", "list_name", "role", "expires_at"}
     assert preview["kind"]["enum"] == ["link", "email"]
@@ -160,11 +158,14 @@ def test_share_link_is_read_only_and_can_be_revoked(client, monkeypatch):
     assert public.status_code == 200
     assert public.json()["items"][0]["name"] == "PS5"
     assert public.json()["items"][0]["reserved_label"] is None
-    assert client.post(
-        f"/api/lists/{list_id}/items",
-        json={"name": "Outro", "url": "https://www.kabum.com.br/produto/1"},
-        headers={"Authorization": "Bearer guest"},
-    ).status_code == 401
+    assert (
+        client.post(
+            f"/api/lists/{list_id}/items",
+            json={"name": "Outro", "url": "https://www.kabum.com.br/produto/1"},
+            headers={"Authorization": "Bearer guest"},
+        ).status_code
+        == 401
+    )
 
     claim = client.post(f"/api/share/{token}/items/{item['id']}/reservation", json={"name": "Marina"})
     assert claim.status_code == 200
@@ -326,7 +327,9 @@ def test_moving_a_category_rejects_cycles_depth_and_other_lists(client):
 
     top = chain[0]["id"]
     assert client.patch(f"/api/categories/{top}", json={"parent_id": top}, headers=headers).status_code == 400
-    assert client.patch(f"/api/categories/{top}", json={"parent_id": chain[2]["id"]}, headers=headers).status_code == 400
+    assert (
+        client.patch(f"/api/categories/{top}", json={"parent_id": chain[2]["id"]}, headers=headers).status_code == 400
+    )
 
     side = _category(client, headers, list_id, "Lado")
     child = _category(client, headers, list_id, "Filho", side["id"])
@@ -506,7 +509,12 @@ def test_refresh_keeps_previous_when_fetch_fails(client, monkeypatch):
     assert settled["message"] == "Não consegui atualizar agora. Edite o preço ou toque em Tentar de novo."
     monkeypatch.setattr(
         "app.main.extract_product",
-        lambda url: Extracted(status="failed", message="Essa loja bloqueia a busca automática; edite o preço manualmente", scrape_error="blocked", final_url=url),
+        lambda url: Extracted(
+            status="failed",
+            message="Essa loja bloqueia a busca automática; edite o preço manualmente",
+            scrape_error="blocked",
+            final_url=url,
+        ),
     )
     blocked = client.post(f"/api/items/{item['id']}/refresh", headers=headers)
     assert blocked.status_code == 200
@@ -536,6 +544,7 @@ def test_rate_limit_blocks_repeated_login(client):
 
 def test_rate_limit_uses_forwarded_ip_only_with_secret(client, monkeypatch, caplog):
     from app.limit import auth_limiter
+
     monkeypatch.setenv("WISHLY_BFF_SECRET", "segredo-do-bff-123456")
     auth_limiter.limit = 1
     auth_limiter.reset()
@@ -558,10 +567,18 @@ def test_rate_limit_uses_forwarded_ip_only_with_secret(client, monkeypatch, capl
     finally:
         auth_limiter.limit = 10000
         auth_limiter.reset()
+
+
 def test_scraper_rejects_private_and_non_http(client):
     headers, _user = _auth(client, "rede@example.com")
     list_id = client.get("/api/lists", headers=headers).json()["lists"][0]["id"]
-    for url in ("file:///etc/passwd", "ftp://example.com/a", "http://127.0.0.1/x", "http://10.1.1.1/x", "http://169.254.1.1/x"):
+    for url in (
+        "file:///etc/passwd",
+        "ftp://example.com/a",
+        "http://127.0.0.1/x",
+        "http://10.1.1.1/x",
+        "http://169.254.1.1/x",
+    ):
         response = client.post(f"/api/lists/{list_id}/items", json={"name": "Local", "url": url}, headers=headers)
         assert response.status_code == 400, url
 
@@ -634,16 +651,22 @@ def test_purchased_splits_totals_and_viewers_cannot_toggle(client, monkeypatch):
     editor, _editor = _auth(client, "edita@example.com")
     viewer, _viewer = _auth(client, "olha@example.com")
     list_id = client.get("/api/lists", headers=ana).json()["lists"][0]["id"]
-    assert client.post(
-        f"/api/lists/{list_id}/members",
-        json={"email": "edita@example.com", "role": "editor"},
-        headers=ana,
-    ).status_code == 200
-    assert client.post(
-        f"/api/lists/{list_id}/members",
-        json={"email": "olha@example.com", "role": "viewer"},
-        headers=ana,
-    ).status_code == 200
+    assert (
+        client.post(
+            f"/api/lists/{list_id}/members",
+            json={"email": "edita@example.com", "role": "editor"},
+            headers=ana,
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/api/lists/{list_id}/members",
+            json={"email": "olha@example.com", "role": "viewer"},
+            headers=ana,
+        ).status_code
+        == 200
+    )
     first = client.post(
         f"/api/lists/{list_id}/items",
         json={"name": "PS5", "url": "https://www.kabum.com.br/produto/1"},
@@ -661,7 +684,9 @@ def test_purchased_splits_totals_and_viewers_cannot_toggle(client, monkeypatch):
     assert marked.json()["purchased"] is True
     assert marked.json()["purchased_at"]
     assert marked.json()["purchased_by_label"] == "Edita"
-    assert client.patch(f"/api/items/{first.json()['id']}", json={"purchased": False}, headers=viewer).status_code == 403
+    assert (
+        client.patch(f"/api/items/{first.json()['id']}", json={"purchased": False}, headers=viewer).status_code == 403
+    )
     listed = client.get(f"/api/lists/{list_id}/items", headers=viewer).json()
     assert listed["items"][0]["purchased"] is True or any(item["purchased"] for item in listed["items"])
     assert listed["totals"] == [{"currency": "BRL", "amount": 6196.39}]
@@ -745,10 +770,7 @@ def test_email_invites_migration_and_active_uniqueness(tmp_path, monkeypatch):
         "accepted_by",
         "accepted_at",
     }
-    indexes = {
-        row[1]: row[2]
-        for row in raw.execute("PRAGMA index_list(email_invites)")
-    }
+    indexes = {row[1]: row[2] for row in raw.execute("PRAGMA index_list(email_invites)")}
     assert indexes["uq_email_invites_list_email_active"] == 1
     assert indexes["uq_email_invites_token_digest"] == 1
     active_index = raw.execute(
@@ -840,34 +862,31 @@ def test_db_email_invite_rotation_and_status_transitions(tmp_path, monkeypatch):
         stored = conn.execute("SELECT token_digest FROM email_invites WHERE id = ?", (created["id"],)).fetchone()
         assert stored["token_digest"] == "digest-1"
 
-    rotated = database.upsert_email_invite(
-        list_id, "invitee@example.com", "viewer", "digest-2", future
-    )
+    rotated = database.upsert_email_invite(list_id, "invitee@example.com", "viewer", "digest-2", future)
     assert rotated["id"] == created["id"]
     assert rotated["role"] == "viewer"
     assert database.get_email_invite_by_digest("digest-1") is None
     assert _found(database.get_email_invite_by_digest("digest-2"))["id"] == created["id"]
     assert "token_digest" not in database.list_email_invites(list_id)[0]
-    rotated_again = database.rotate_email_invite(
-        list_id, created["id"], "digest-rotation", future
-    )
+    rotated_again = database.rotate_email_invite(list_id, created["id"], "digest-rotation", future)
     assert _found(rotated_again)["id"] == created["id"]
     assert database.get_email_invite_by_digest("digest-2") is None
     assert _found(database.get_email_invite_by_digest("digest-rotation"))["id"] == created["id"]
 
     with database.connect() as conn:
-        assert conn.execute(
-            "SELECT COUNT(*) AS n FROM email_invites WHERE list_id = ? AND email = ?",
-            (list_id, "invitee@example.com"),
-        ).fetchone()["n"] == 1
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) AS n FROM email_invites WHERE list_id = ? AND email = ?",
+                (list_id, "invitee@example.com"),
+            ).fetchone()["n"]
+            == 1
+        )
 
     unregistered = database.upsert_email_invite(
         list_id, "unregistered@example.com", "editor", "digest-unregistered", future
     )
     with pytest.raises(ValueError):
-        database.set_email_invite_status(
-            unregistered["id"], "accepted", accepted_by=other_user["id"]
-        )
+        database.set_email_invite_status(unregistered["id"], "accepted", accepted_by=other_user["id"])
     with pytest.raises(ValueError):
         database.set_email_invite_status(unregistered["id"], "not-a-status")
     assert _found(database.get_email_invite_by_digest("digest-unregistered"))["status"] == "pending"
@@ -917,9 +936,10 @@ def test_db_email_invite_rotation_and_status_transitions(tmp_path, monkeypatch):
     assert expiring["id"] != "expiring-invite"
     assert database.get_email_invite_by_digest("digest-5") is None
     with database.connect() as conn:
-        assert conn.execute(
-            "SELECT status FROM email_invites WHERE id = ?", ("expiring-invite",)
-        ).fetchone()["status"] == "expired"
+        assert (
+            conn.execute("SELECT status FROM email_invites WHERE id = ?", ("expiring-invite",)).fetchone()["status"]
+            == "expired"
+        )
     assert database.accept_email_invite(expiring["id"], other_user["id"]) is False
     assert database.get_email_invite_by_digest("digest-6") is not None
 
@@ -962,9 +982,10 @@ def test_db_email_invite_rotation_and_status_transitions(tmp_path, monkeypatch):
         )
     assert database.accept_email_invite("expired-on-accept", invitee["id"]) is False
     with database.connect() as conn:
-        assert conn.execute(
-            "SELECT status FROM email_invites WHERE id = ?", ("expired-on-accept",)
-        ).fetchone()["status"] == "expired"
+        assert (
+            conn.execute("SELECT status FROM email_invites WHERE id = ?", ("expired-on-accept",)).fetchone()["status"]
+            == "expired"
+        )
     listed_invites = database.list_email_invites(list_id)
     assert next(invite for invite in listed_invites if invite["id"] == "expired-on-list")["status"] == "expired"
 
@@ -993,11 +1014,14 @@ def test_collaboration_roles_invites_and_viewer_cannot_write(client, monkeypatch
     )
     assert added.status_code == 200
     assert {member["email"]: member["role"] for member in added.json()["members"]}["bia@example.com"] == "editor"
-    assert client.post(
-        f"/api/lists/{list_id}/members",
-        json={"email": "bia@example.com", "role": "editor"},
-        headers=bia,
-    ).status_code == 403
+    assert (
+        client.post(
+            f"/api/lists/{list_id}/members",
+            json={"email": "bia@example.com", "role": "editor"},
+            headers=bia,
+        ).status_code
+        == 403
+    )
 
     item = client.post(
         f"/api/lists/{list_id}/items",
@@ -1035,11 +1059,14 @@ def test_collaboration_roles_invites_and_viewer_cannot_write(client, monkeypatch
     assert seen.status_code == 200
     assert seen.json()["categories"]
     assert seen.json()["totals"]
-    assert client.post(
-        f"/api/lists/{list_id}/items",
-        json={"name": "Nope", "url": "https://www.kabum.com.br/produto/3"},
-        headers=caio,
-    ).status_code == 403
+    assert (
+        client.post(
+            f"/api/lists/{list_id}/items",
+            json={"name": "Nope", "url": "https://www.kabum.com.br/produto/3"},
+            headers=caio,
+        ).status_code
+        == 403
+    )
     assert client.patch(f"/api/items/{item.json()['id']}", json={"name": "Mudou"}, headers=caio).status_code == 403
     assert client.delete(f"/api/items/{item.json()['id']}", headers=caio).status_code == 403
     category_id = seen.json()["categories"][0]["id"]
@@ -1057,11 +1084,14 @@ def test_collaboration_roles_invites_and_viewer_cannot_write(client, monkeypatch
         headers=ana,
     )
     assert promoted.status_code == 200
-    assert client.post(
-        f"/api/lists/{list_id}/items",
-        json={"name": "Agora", "url": "https://www.kabum.com.br/produto/4"},
-        headers=caio,
-    ).status_code == 201
+    assert (
+        client.post(
+            f"/api/lists/{list_id}/items",
+            json={"name": "Agora", "url": "https://www.kabum.com.br/produto/4"},
+            headers=caio,
+        ).status_code
+        == 201
+    )
     demoted = client.patch(
         f"/api/lists/{list_id}/members/{member_id}",
         json={"role": "viewer"},
@@ -1069,11 +1099,14 @@ def test_collaboration_roles_invites_and_viewer_cannot_write(client, monkeypatch
     )
     assert demoted.status_code == 200
     owner_id = next(member["user_id"] for member in demoted.json()["members"] if member["role"] == "owner")
-    assert client.patch(
-        f"/api/lists/{list_id}/members/{owner_id}",
-        json={"role": "viewer"},
-        headers=ana,
-    ).status_code == 404
+    assert (
+        client.patch(
+            f"/api/lists/{list_id}/members/{owner_id}",
+            json={"role": "viewer"},
+            headers=ana,
+        ).status_code
+        == 404
+    )
 
     editor_link = client.post(f"/api/lists/{list_id}/invites/editor", headers=ana).json()
     viewer_link = client.post(f"/api/lists/{list_id}/invites/viewer", headers=ana).json()
@@ -1154,16 +1187,22 @@ def test_email_invite_existing_account_and_normalized_duplicate(client):
     assert len([member for member in db.list_members(list_id) if member["user_id"] == bia_user["id"]]) == 1
     assert client.get(f"/api/lists/{list_id}/email-invites", headers=bia).status_code == 403
 
-    assert client.post(
-        f"/api/lists/{list_id}/email-invites",
-        json={"email": ana_user["email"], "role": "viewer"},
-        headers=ana,
-    ).status_code == 400
-    assert client.post(
-        f"/api/lists/{list_id}/email-invites",
-        json={"email": "unknown@example.com", "role": "owner"},
-        headers=ana,
-    ).status_code == 400
+    assert (
+        client.post(
+            f"/api/lists/{list_id}/email-invites",
+            json={"email": ana_user["email"], "role": "viewer"},
+            headers=ana,
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            f"/api/lists/{list_id}/email-invites",
+            json={"email": "unknown@example.com", "role": "owner"},
+            headers=ana,
+        ).status_code
+        == 400
+    )
 
 
 def test_email_invite_lifecycle_and_email_bound_acceptance(client, monkeypatch):
@@ -1248,10 +1287,13 @@ def test_email_invite_lifecycle_and_email_bound_acceptance(client, monkeypatch):
         headers=ana,
     ).json()["invite"]
     cancelled_token = sent[-1]["json"]["text"].split("https://wishly.example/c/", 1)[1].split()[0]
-    assert client.delete(
-        f"/api/lists/{list_id}/email-invites/{cancelled['id']}",
-        headers=ana,
-    ).status_code == 204
+    assert (
+        client.delete(
+            f"/api/lists/{list_id}/email-invites/{cancelled['id']}",
+            headers=ana,
+        ).status_code
+        == 204
+    )
     assert client.post(f"/api/invites/{cancelled_token}/accept", headers=caio).status_code == 404
 
     replaced = client.post(
@@ -1324,9 +1366,9 @@ def test_email_invite_delivery_failure_is_recoverable_and_rate_limited(client, m
     assert invite["status"] == "failed"
     assert "token_digest" not in invite
     with db.connect() as conn:
-        old_digest = conn.execute(
-            "SELECT token_digest FROM email_invites WHERE id = ?", (invite["id"],)
-        ).fetchone()["token_digest"]
+        old_digest = conn.execute("SELECT token_digest FROM email_invites WHERE id = ?", (invite["id"],)).fetchone()[
+            "token_digest"
+        ]
     assert "failure@example.com" not in caplog.text
     assert "provider-secret-response" not in caplog.text
     assert old_digest not in caplog.text
@@ -1345,9 +1387,9 @@ def test_email_invite_delivery_failure_is_recoverable_and_rate_limited(client, m
     assert resent.json()["invite"]["status"] == "pending"
     assert sent
     with db.connect() as conn:
-        new_digest = conn.execute(
-            "SELECT token_digest FROM email_invites WHERE id = ?", (invite["id"],)
-        ).fetchone()["token_digest"]
+        new_digest = conn.execute("SELECT token_digest FROM email_invites WHERE id = ?", (invite["id"],)).fetchone()[
+            "token_digest"
+        ]
     assert new_digest != old_digest
     assert db.get_email_invite_by_digest(old_digest) is None
     assert client.delete(f"/api/lists/{list_id}/email-invites/{invite['id']}", headers=ana).status_code == 204
@@ -1513,7 +1555,12 @@ def test_refresh_renames_an_access_denied_item(client, monkeypatch):
 def test_failed_scrape_names_the_item_from_the_slug(client, monkeypatch):
     monkeypatch.setattr(
         "app.main.extract_product",
-        lambda url: Extracted(status="failed", message="Não consegui ler o preço; edite manualmente", scrape_error="parse http=200", final_url=url),
+        lambda url: Extracted(
+            status="failed",
+            message="Não consegui ler o preço; edite manualmente",
+            scrape_error="parse http=200",
+            final_url=url,
+        ),
     )
     headers, _user = _auth(client, "slug@example.com")
     list_id = client.get("/api/lists", headers=headers).json()["lists"][0]["id"]
@@ -1533,7 +1580,13 @@ def test_refresh_replaces_a_missing_price(client, monkeypatch):
     def fake(url):
         calls["n"] += 1
         if calls["n"] == 1:
-            return Extracted(status="failed", message="Não consegui ler o preço; edite manualmente", scrape_error="parse", title="TV", final_url=url)
+            return Extracted(
+                status="failed",
+                message="Não consegui ler o preço; edite manualmente",
+                scrape_error="parse",
+                title="TV",
+                final_url=url,
+            )
         return Extracted(
             status="ok",
             title="TV",
@@ -1568,7 +1621,14 @@ def test_price_drop_is_recorded_and_cron_stays_off(client, monkeypatch):
 
     def fake(url):
         prices["n"] += 1
-        return Extracted(title="TV", price=100 if prices["n"] == 1 else 80, currency="BRL", status="ok", image_url="https://images.example.com/tv.jpg", final_url=url)
+        return Extracted(
+            title="TV",
+            price=100 if prices["n"] == 1 else 80,
+            currency="BRL",
+            status="ok",
+            image_url="https://images.example.com/tv.jpg",
+            final_url=url,
+        )
 
     monkeypatch.setattr("app.main.extract_product", fake)
     headers, _user = _auth(client, "preco@example.com")
@@ -1600,7 +1660,12 @@ def test_notes_details_and_manual_order(client, monkeypatch):
     def add(name):
         response = client.post(
             f"/api/lists/{list_id}/items",
-            json={"name": name, "url": f"https://www.kabum.com.br/produto/{name}", "priority": "talvez", "note": "rascunho"},
+            json={
+                "name": name,
+                "url": f"https://www.kabum.com.br/produto/{name}",
+                "priority": "talvez",
+                "note": "rascunho",
+            },
             headers=headers,
         )
         assert response.status_code == 201, response.text
@@ -1610,7 +1675,14 @@ def test_notes_details_and_manual_order(client, monkeypatch):
     second = add("beta")
     patched = client.patch(
         f"/api/items/{first}",
-        json={"priority": "muito", "note": "Presente da sala", "color": "azul", "size_label": "M", "voltage": "110V", "quantity": 2},
+        json={
+            "priority": "muito",
+            "note": "Presente da sala",
+            "color": "azul",
+            "size_label": "M",
+            "voltage": "110V",
+            "quantity": 2,
+        },
         headers=headers,
     )
     assert patched.status_code == 200, patched.text
@@ -1664,7 +1736,14 @@ def test_notes_details_and_manual_order(client, monkeypatch):
 def test_create_keeps_typed_price_and_details(client, monkeypatch):
     monkeypatch.setattr(
         "app.main.extract_product",
-        lambda url: Extracted(title="Da loja", price=50, currency="USD", status="ok", image_url="https://images.example.com/loja.jpg", final_url=url),
+        lambda url: Extracted(
+            title="Da loja",
+            price=50,
+            currency="USD",
+            status="ok",
+            image_url="https://images.example.com/loja.jpg",
+            final_url=url,
+        ),
     )
     headers, _user = _auth(client, "detalhe@example.com")
     list_id = client.get("/api/lists", headers=headers).json()["lists"][0]["id"]
@@ -1707,7 +1786,16 @@ def test_debug_fetch_stays_off_unless_enabled(client, monkeypatch):
     monkeypatch.setenv("WISHLY_DEBUG_FETCH", "1")
     monkeypatch.setattr(
         "app.main.extract_product",
-        lambda url: Extracted(status="ok", price=10, currency="BRL", title="Copo", scrape_error="ok parse", http_status=200, via="test", final_url=url),
+        lambda url: Extracted(
+            status="ok",
+            price=10,
+            currency="BRL",
+            title="Copo",
+            scrape_error="ok parse",
+            http_status=200,
+            via="test",
+            final_url=url,
+        ),
     )
     opened = client.get("/api/debug/fetch", params={"url": "https://example.com/produto"})
     assert opened.status_code == 200
@@ -1843,9 +1931,13 @@ def test_profile_name_email_password_and_avatar(client, monkeypatch):
     assert clash.status_code == 201
     taken = client.post("/api/me/email", json={"email": "outra@example.com", "password": "errada"}, headers=headers)
     assert taken.status_code == 401
-    taken = client.post("/api/me/email", json={"email": "outra@example.com", "password": "senha-forte"}, headers=headers)
+    taken = client.post(
+        "/api/me/email", json={"email": "outra@example.com", "password": "senha-forte"}, headers=headers
+    )
     assert taken.status_code == 409
-    moved = client.post("/api/me/email", json={"email": "ana.nova@example.com", "password": "senha-forte"}, headers=headers)
+    moved = client.post(
+        "/api/me/email", json={"email": "ana.nova@example.com", "password": "senha-forte"}, headers=headers
+    )
     assert moved.status_code == 200, moved.text
     headers = {"Authorization": f"Bearer {moved.json()['token']}"}
     assert moved.json()["user"]["email"] == "ana.nova@example.com"
@@ -1930,6 +2022,7 @@ def test_display_name_is_current_on_members_and_items(client, monkeypatch):
     item = next(entry for entry in loaded["items"] if entry["id"] == item_id)
     assert item["added_by_label"] == "César Willemberg"
     assert item["reserved_label"] == "César Willemberg"
+
 
 def test_editing_an_item_does_not_look_up_an_unchanged_link(client, monkeypatch):
     """A store that is down (or a host that no longer resolves) must not block editing a name or note."""
@@ -2085,13 +2178,67 @@ def test_scrape_report_needs_the_debug_token_and_groups_by_store(client, monkeyp
     assert client.get("/api/debug/scrape-report", headers={"x-wishly-debug": "errado"}).status_code == 404
 
     now = datetime.now(timezone.utc)
-    db.record_scrape_attempt(domain="kabum.com.br", trigger="create", status="ok", kind="ok", via="kabum-api", price_found=True, image_found=True, duration_ms=100, now=now - timedelta(days=120))
-    db.record_scrape_attempt(domain="kabum.com.br", trigger="create", status="ok", kind="ok", via="kabum-api", price_found=True, image_found=True, duration_ms=200)
-    db.record_scrape_attempt(domain="kabum.com.br", trigger="refresh", status="failed", kind="blocked", via="curl_cffi", proxy_used=True, duration_ms=400)
-    db.record_scrape_attempt(domain="magazineluiza.com.br", trigger="create", status="ok", kind="ok", via="scraperapi", proxy_used=True, price_found=True, duration_ms=9000)
-    db.record_scrape_attempt(domain="magazineluiza.com.br", trigger="cron", status="failed", kind="blocked", via="httpx", duration_ms=1000)
-    db.record_scrape_attempt(domain="magazineluiza.com.br", trigger="create", status="partial", kind="parse", via="httpx", image_found=True, duration_ms=2000)
-    db.record_scrape_attempt(domain="pichau.com.br", trigger="create", status="failed", kind="not_found", via="curl_cffi", duration_ms=50, now=now - timedelta(days=40))
+    db.record_scrape_attempt(
+        domain="kabum.com.br",
+        trigger="create",
+        status="ok",
+        kind="ok",
+        via="kabum-api",
+        price_found=True,
+        image_found=True,
+        duration_ms=100,
+        now=now - timedelta(days=120),
+    )
+    db.record_scrape_attempt(
+        domain="kabum.com.br",
+        trigger="create",
+        status="ok",
+        kind="ok",
+        via="kabum-api",
+        price_found=True,
+        image_found=True,
+        duration_ms=200,
+    )
+    db.record_scrape_attempt(
+        domain="kabum.com.br",
+        trigger="refresh",
+        status="failed",
+        kind="blocked",
+        via="curl_cffi",
+        proxy_used=True,
+        duration_ms=400,
+    )
+    db.record_scrape_attempt(
+        domain="magazineluiza.com.br",
+        trigger="create",
+        status="ok",
+        kind="ok",
+        via="scraperapi",
+        proxy_used=True,
+        price_found=True,
+        duration_ms=9000,
+    )
+    db.record_scrape_attempt(
+        domain="magazineluiza.com.br", trigger="cron", status="failed", kind="blocked", via="httpx", duration_ms=1000
+    )
+    db.record_scrape_attempt(
+        domain="magazineluiza.com.br",
+        trigger="create",
+        status="partial",
+        kind="parse",
+        via="httpx",
+        image_found=True,
+        duration_ms=2000,
+    )
+    db.record_scrape_attempt(
+        domain="pichau.com.br",
+        trigger="create",
+        status="failed",
+        kind="not_found",
+        via="curl_cffi",
+        duration_ms=50,
+        now=now - timedelta(days=40),
+    )
 
     good = {"x-wishly-debug": "token-de-debug-longo"}
     assert client.get("/api/debug/scrape-report", params={"days": 0}, headers=good).status_code == 400
@@ -2132,7 +2279,10 @@ def test_debug_fetch_accepts_the_token_and_records_the_attempt(client, monkeypat
     monkeypatch.setattr("app.main.ensure_public_url", lambda url: url)
     monkeypatch.setattr("app.main.extract_product", lambda url: _ok(url))
     url = "https://www.kabum.com.br/produto/953110/ps5"
-    assert client.get("/api/debug/fetch", params={"url": url}, headers={"x-wishly-debug": "token-errado"}).status_code == 404
+    assert (
+        client.get("/api/debug/fetch", params={"url": url}, headers={"x-wishly-debug": "token-errado"}).status_code
+        == 404
+    )
     opened = client.get("/api/debug/fetch", params={"url": url}, headers={"x-wishly-debug": "token-de-debug-longo"})
     assert opened.status_code == 200
     assert opened.json()["price"] == 6196.39

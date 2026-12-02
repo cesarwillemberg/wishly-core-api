@@ -35,9 +35,7 @@ def upgrade() -> None:
     op.add_column("lists", sa.Column("short_code", sa.Text(), nullable=True))
     op.create_index("uq_lists_short_code", "lists", ["short_code"], unique=True)
     bind = op.get_bind()
-    rows = bind.execute(
-        sa.text("SELECT id FROM lists WHERE share_token IS NOT NULL AND short_code IS NULL")
-    ).fetchall()
+    rows = bind.execute(sa.text("SELECT id FROM lists WHERE share_token IS NOT NULL AND short_code IS NULL")).fetchall()
     used: set[str] = set()
     for row in rows:
         list_id = row[0]

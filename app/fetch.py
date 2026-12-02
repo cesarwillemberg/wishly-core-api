@@ -39,10 +39,7 @@ BROWSER_HEADERS = {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     ),
-    "Accept": (
-        "text/html,application/xhtml+xml,application/xml;q=0.9,"
-        "image/avif,image/webp,image/apng,*/*;q=0.8"
-    ),
+    "Accept": ("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"),
     "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
     "Cache-Control": "no-cache",
     "Pragma": "no-cache",
@@ -141,7 +138,9 @@ def is_public_ip(value: object) -> bool:
         return False
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
-    blocked = ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+    blocked = (
+        ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+    )
     return not blocked and ip.is_global
 
 
@@ -161,7 +160,12 @@ def resolve_public_target(url: str) -> PublicTarget:
     elif port not in ALLOWED_PORTS:
         raise ValueError(_PORT_MESSAGE)
     host = parsed.hostname.strip("[]").rstrip(".").lower()
-    if host in {"localhost", "localhost.localdomain"} or host.endswith(".localhost") or host.endswith(".local") or host.endswith(".internal"):
+    if (
+        host in {"localhost", "localhost.localdomain"}
+        or host.endswith(".localhost")
+        or host.endswith(".local")
+        or host.endswith(".internal")
+    ):
         raise ValueError(_INTERNAL_MESSAGE)
     literal = _ip_literal(host)
     if literal is not None:
@@ -405,7 +409,9 @@ def fetch_html(url: str, timeout: float = 10.0) -> FetchResult:
 
 
 def proxy_configured() -> bool:
-    return bool((os.environ.get("WISHLY_FETCH_PROXY_URL") or "").strip() or (os.environ.get("SCRAPER_API_KEY") or "").strip())
+    return bool(
+        (os.environ.get("WISHLY_FETCH_PROXY_URL") or "").strip() or (os.environ.get("SCRAPER_API_KEY") or "").strip()
+    )
 
 
 SCRAPERAPI_ENDPOINT = "https://api.scraperapi.com/"
@@ -588,7 +594,9 @@ def _amazon_curl(url: str, timeout: float) -> FetchResult | None:
     return best
 
 
-def _with_curl(url: str, timeout: float, profile: str = "chrome131", headers: dict[str, str] | None = None) -> FetchResult:
+def _with_curl(
+    url: str, timeout: float, profile: str = "chrome131", headers: dict[str, str] | None = None
+) -> FetchResult:
     from curl_cffi import requests as creq
 
     with creq.Session() as session:
