@@ -63,11 +63,23 @@ class ReserveBody(BaseModel):
 class CategoryBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
     name: str
+    parent_id: str | None = None
+
+
+class CategoryUpdate(BaseModel):
+    """Rename and/or move. Sending `parent_id: null` moves the category to the root."""
+
+    model_config = ConfigDict(extra="ignore")
+    name: str | None = None
+    parent_id: str | None = None
 
 
 class CategoryOrder(BaseModel):
+    """Every category of the list, or, with `parent_id` (null for the root), exactly one level."""
+
     model_config = ConfigDict(extra="ignore")
     ids: list[str]
+    parent_id: str | None = None
 
 
 class ItemOrder(BaseModel):
@@ -1529,13 +1541,29 @@ def get_items(list_id: str, request: Request, user: dict = Depends(current_user)
 @app.post("/api/lists/{list_id}/categories", status_code=201)
 def post_category(list_id: str, body: CategoryBody, user: dict = Depends(current_user)):
     _access(list_id, user, "editor")
-    return db.create_category(list_id, _clean_name(body.name))
+    name = _clean_name(body.name)
+    parent_id = _category_on_list(list_id, body.parent_id)
+    try:
+        return db.create_category(list_id, name, parent_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @app.patch("/api/categories/{category_id}")
-def patch_category(category_id: str, body: CategoryBody, user: dict = Depends(current_user)):
-    _require_category(category_id, user)
-    updated = db.rename_category(category_id, _clean_name(body.name))
+def patch_category(category_id: str, body: CategoryUpdate, user: dict = Depends(current_user)):
+    category = _require_category(category_id, user)
+    sent = body.model_fields_set
+    if "name" not in sent and "parent_id" not in sent:
+        raise HTTPException(400, "Informe um nome.")
+    changes: dict = {}
+    if "name" in sent:
+        changes["name"] = _clean_name(body.name or "")
+    if "parent_id" in sent:
+        changes["parent_id"] = _category_on_list(category["list_id"], body.parent_id)
+    try:
+        updated = db.update_category(category_id, **changes)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     if updated is None:
         raise HTTPException(404, "Categoria não encontrada.")
     return updated
@@ -1553,6 +1581,9 @@ def remove_category(category_id: str, user: dict = Depends(current_user)):
 def reorder_categories(list_id: str, body: CategoryOrder, user: dict = Depends(current_user)):
     _access(list_id, user, "editor")
     try:
+        if "parent_id" in body.model_fields_set:
+            parent_id = _category_on_list(list_id, body.parent_id)
+            return {"categories": db.reorder_categories(list_id, body.ids, parent_id)}
         return {"categories": db.reorder_categories(list_id, body.ids)}
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

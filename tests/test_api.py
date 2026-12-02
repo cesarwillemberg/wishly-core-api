@@ -251,6 +251,211 @@ def test_categories_belong_to_a_list_and_delete_clears_items(client, monkeypatch
     assert "categories" in shared
 
 
+def _category(client, headers, list_id, name, parent_id=None):
+    body = {"name": name} if parent_id is None else {"name": name, "parent_id": parent_id}
+    response = client.post(f"/api/lists/{list_id}/categories", json=body, headers=headers)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def test_subcategories_nest_under_a_parent_of_the_same_list(client, monkeypatch):
+    monkeypatch.setattr("app.main.extract_product", lambda url: _ok(url))
+    headers, _user = _auth(client, "pc@example.com")
+    other, _user = _auth(client, "outro@example.com")
+    list_id = client.get("/api/lists", headers=headers).json()["lists"][0]["id"]
+    other_list = client.get("/api/lists", headers=other).json()["lists"][0]["id"]
+    perifericos = _category(client, headers, list_id, "Periféricos")
+    assert perifericos["parent_id"] is None
+    mouse = _category(client, headers, list_id, "Mouse", perifericos["id"])
+    assert mouse["parent_id"] == perifericos["id"]
+    foreign = _category(client, other, other_list, "Alheia")
+    wrong = client.post(
+        f"/api/lists/{list_id}/categories",
+        json={"name": "X", "parent_id": foreign["id"]},
+        headers=headers,
+    )
+    assert wrong.status_code == 400
+    item = client.post(
+        f"/api/lists/{list_id}/items",
+        json={"name": "Mouse gamer", "url": "https://www.kabum.com.br/produto/2", "category_id": mouse["id"]},
+        headers=headers,
+    )
+    assert item.status_code == 201
+    loose = client.post(
+        f"/api/lists/{list_id}/items",
+        json={"name": "Kit", "url": "https://www.kabum.com.br/produto/3", "category_id": perifericos["id"]},
+        headers=headers,
+    )
+    assert loose.json()["category_id"] == perifericos["id"]
+    listed = client.get(f"/api/lists/{list_id}/items", headers=headers).json()["categories"]
+    assert {category["name"]: category["parent_id"] for category in listed} == {
+        "Periféricos": None,
+        "Mouse": perifericos["id"],
+    }
+    public = client.post(f"/api/lists/{list_id}/share", headers=headers).json()
+    shared = client.get(f"/api/share/{public['short_code']}").json()["categories"]
+    assert {category["name"]: category["parent_id"] for category in shared}["Mouse"] == perifericos["id"]
+
+
+def test_moving_a_category_rejects_cycles_depth_and_other_lists(client):
+    headers, _user = _auth(client, "arvore@example.com")
+    other, _user = _auth(client, "estranho@example.com")
+    list_id = client.get("/api/lists", headers=headers).json()["lists"][0]["id"]
+    chain = [_category(client, headers, list_id, "Nível 1")]
+    for level in range(2, 6):
+        chain.append(_category(client, headers, list_id, f"Nível {level}", chain[-1]["id"]))
+    too_deep = client.post(
+        f"/api/lists/{list_id}/categories",
+        json={"name": "Nível 6", "parent_id": chain[-1]["id"]},
+        headers=headers,
+    )
+    assert too_deep.status_code == 400
+    assert "5 níveis" in too_deep.json()["detail"]
+
+    top = chain[0]["id"]
+    assert client.patch(f"/api/categories/{top}", json={"parent_id": top}, headers=headers).status_code == 400
+    assert client.patch(f"/api/categories/{top}", json={"parent_id": chain[2]["id"]}, headers=headers).status_code == 400
+
+    side = _category(client, headers, list_id, "Lado")
+    child = _category(client, headers, list_id, "Filho", side["id"])
+    deep = client.patch(f"/api/categories/{side['id']}", json={"parent_id": chain[3]["id"]}, headers=headers)
+    assert deep.status_code == 400
+    moved = client.patch(f"/api/categories/{side['id']}", json={"parent_id": chain[2]["id"]}, headers=headers)
+    assert moved.status_code == 200
+    assert moved.json()["parent_id"] == chain[2]["id"]
+    assert moved.json()["name"] == "Lado"
+    renamed = client.patch(f"/api/categories/{child['id']}", json={"name": "Neto"}, headers=headers)
+    assert renamed.json()["name"] == "Neto"
+    assert renamed.json()["parent_id"] == side["id"]
+    root = client.patch(f"/api/categories/{side['id']}", json={"parent_id": None, "name": "Raiz"}, headers=headers)
+    assert root.json()["parent_id"] is None
+    assert root.json()["name"] == "Raiz"
+    assert client.patch(f"/api/categories/{side['id']}", json={}, headers=headers).status_code == 400
+
+    other_list = client.get("/api/lists", headers=other).json()["lists"][0]["id"]
+    foreign = _category(client, other, other_list, "Alheia")
+    assert (
+        client.patch(f"/api/categories/{side['id']}", json={"parent_id": foreign["id"]}, headers=headers).status_code
+        == 400
+    )
+    assert client.patch(f"/api/categories/{side['id']}", json={"name": "X"}, headers=other).status_code == 404
+
+
+def test_deleting_a_category_moves_subcategories_to_its_parent(client, monkeypatch):
+    monkeypatch.setattr("app.main.extract_product", lambda url: _ok(url))
+    headers, _user = _auth(client, "apaga@example.com")
+    list_id = client.get("/api/lists", headers=headers).json()["lists"][0]["id"]
+    perifericos = _category(client, headers, list_id, "Periféricos")
+    teclado = _category(client, headers, list_id, "Teclado", perifericos["id"])
+    mouse = _category(client, headers, list_id, "Mouse", perifericos["id"])
+    gamer = _category(client, headers, list_id, "Gamer", mouse["id"])
+    sem_fio = _category(client, headers, list_id, "Sem fio", mouse["id"])
+    in_mouse = client.post(
+        f"/api/lists/{list_id}/items",
+        json={"name": "Mouse", "url": "https://www.kabum.com.br/produto/4", "category_id": mouse["id"]},
+        headers=headers,
+    ).json()
+    in_gamer = client.post(
+        f"/api/lists/{list_id}/items",
+        json={"name": "G Pro", "url": "https://www.kabum.com.br/produto/5", "category_id": gamer["id"]},
+        headers=headers,
+    ).json()
+
+    assert client.delete(f"/api/categories/{mouse['id']}", headers=headers).status_code == 204
+    board = client.get(f"/api/lists/{list_id}/items", headers=headers).json()
+    by_id = {category["id"]: category for category in board["categories"]}
+    assert mouse["id"] not in by_id
+    assert by_id[gamer["id"]]["parent_id"] == perifericos["id"]
+    assert by_id[sem_fio["id"]]["parent_id"] == perifericos["id"]
+    siblings = sorted(
+        (category for category in board["categories"] if category["parent_id"] == perifericos["id"]),
+        key=lambda category: (category["position"], category["created_at"]),
+    )
+    assert [category["id"] for category in siblings] == [teclado["id"], gamer["id"], sem_fio["id"]]
+    items = {item["id"]: item for item in board["items"]}
+    assert items[in_mouse["id"]]["category_id"] is None
+    assert items[in_gamer["id"]]["category_id"] == gamer["id"]
+
+    assert client.delete(f"/api/categories/{perifericos['id']}", headers=headers).status_code == 204
+    after = client.get(f"/api/lists/{list_id}/items", headers=headers).json()["categories"]
+    assert {category["id"]: category["parent_id"] for category in after} == {
+        teclado["id"]: None,
+        gamer["id"]: None,
+        sem_fio["id"]: None,
+    }
+
+
+def test_reordering_one_level_keeps_the_other_levels(client):
+    headers, _user = _auth(client, "ordem@example.com")
+    viewer, _user = _auth(client, "olha@example.com")
+    list_id = client.get("/api/lists", headers=headers).json()["lists"][0]["id"]
+    casa = _category(client, headers, list_id, "Casa")
+    pc = _category(client, headers, list_id, "PC")
+    mouse = _category(client, headers, list_id, "Mouse", pc["id"])
+    teclado = _category(client, headers, list_id, "Teclado", pc["id"])
+    monitor = _category(client, headers, list_id, "Monitor", pc["id"])
+
+    def level(categories, parent_id):
+        found = [category for category in categories if category["parent_id"] == parent_id]
+        found.sort(key=lambda category: (category["position"], category["created_at"]))
+        return [category["id"] for category in found]
+
+    ordered = client.post(
+        f"/api/lists/{list_id}/categories/reorder",
+        json={"parent_id": pc["id"], "ids": [monitor["id"], mouse["id"], teclado["id"]]},
+        headers=headers,
+    )
+    assert ordered.status_code == 200
+    assert level(ordered.json()["categories"], pc["id"]) == [monitor["id"], mouse["id"], teclado["id"]]
+    assert level(ordered.json()["categories"], None) == [casa["id"], pc["id"]]
+
+    roots = client.post(
+        f"/api/lists/{list_id}/categories/reorder",
+        json={"parent_id": None, "ids": [pc["id"], casa["id"]]},
+        headers=headers,
+    )
+    assert level(roots.json()["categories"], None) == [pc["id"], casa["id"]]
+    assert level(roots.json()["categories"], pc["id"]) == [monitor["id"], mouse["id"], teclado["id"]]
+
+    partial = client.post(
+        f"/api/lists/{list_id}/categories/reorder",
+        json={"parent_id": pc["id"], "ids": [monitor["id"], mouse["id"]]},
+        headers=headers,
+    )
+    assert partial.status_code == 400
+    mixed = client.post(
+        f"/api/lists/{list_id}/categories/reorder",
+        json={"parent_id": None, "ids": [pc["id"], casa["id"], mouse["id"]]},
+        headers=headers,
+    )
+    assert mixed.status_code == 400
+
+    legacy = client.post(
+        f"/api/lists/{list_id}/categories/reorder",
+        json={"ids": [casa["id"], teclado["id"], pc["id"], mouse["id"], monitor["id"]]},
+        headers=headers,
+    )
+    assert legacy.status_code == 200
+    assert level(legacy.json()["categories"], None) == [casa["id"], pc["id"]]
+    assert level(legacy.json()["categories"], pc["id"]) == [teclado["id"], mouse["id"], monitor["id"]]
+
+    client.post(f"/api/lists/{list_id}/members", json={"email": "olha@example.com", "role": "viewer"}, headers=headers)
+    blocked = client.post(
+        f"/api/lists/{list_id}/categories/reorder",
+        json={"parent_id": None, "ids": [pc["id"], casa["id"]]},
+        headers=viewer,
+    )
+    assert blocked.status_code == 403
+    assert (
+        client.post(
+            f"/api/lists/{list_id}/categories",
+            json={"name": "X", "parent_id": pc["id"]},
+            headers=viewer,
+        ).status_code
+        == 403
+    )
+
+
 def test_well_known_links(client, monkeypatch):
     monkeypatch.setenv("ANDROID_PACKAGE", "com.wishly.app")
     monkeypatch.setenv("ANDROID_SHA256_FINGERPRINTS", "AA:BB, CC:DD")
