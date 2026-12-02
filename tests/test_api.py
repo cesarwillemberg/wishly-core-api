@@ -317,6 +317,27 @@ def test_rate_limit_blocks_repeated_login(client):
         auth_limiter.reset()
 
 
+def test_rate_limit_uses_forwarded_ip_only_with_secret(client, monkeypatch):
+    from app.limit import auth_limiter
+    monkeypatch.setenv("WISHLY_BFF_SECRET", "segredo-do-bff-123456")
+    auth_limiter.limit = 1
+    auth_limiter.reset()
+    try:
+        payload = {"email": "ninguem@example.com", "password": "senha-forte"}
+        signed = {"x-wishly-proxy-secret": "segredo-do-bff-123456"}
+        first = client.post("/api/auth/login", json=payload, headers={**signed, "x-wishly-client-ip": "203.0.113.5"})
+        other = client.post("/api/auth/login", json=payload, headers={**signed, "x-wishly-client-ip": "203.0.113.6"})
+        again = client.post("/api/auth/login", json=payload, headers={**signed, "x-wishly-client-ip": "203.0.113.5"})
+        assert (first.status_code, other.status_code, again.status_code) == (401, 401, 429)
+        # Wrong secret or bad address: the header is ignored and everyone shares the proxy bucket.
+        auth_limiter.reset()
+        forged = {"x-wishly-proxy-secret": "errado-errado-errado", "x-wishly-client-ip": "198.51.100.1"}
+        assert client.post("/api/auth/login", json=payload, headers=forged).status_code == 401
+        forged["x-wishly-client-ip"] = "198.51.100.2"
+        assert client.post("/api/auth/login", json=payload, headers=forged).status_code == 429
+    finally:
+        auth_limiter.limit = 10000
+        auth_limiter.reset()
 def test_scraper_rejects_private_and_non_http(client):
     headers, _user = _auth(client, "rede@example.com")
     list_id = client.get("/api/lists", headers=headers).json()["lists"][0]["id"]

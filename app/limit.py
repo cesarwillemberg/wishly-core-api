@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hmac
+import ipaddress
 import os
 import time
 from collections import defaultdict
@@ -51,8 +53,26 @@ account_limiter = RateLimiter(_limit_from_env("WISHLY_ACCOUNT_RATE", 10))
 invite_limiter = RateLimiter(_limit_from_env("WISHLY_INVITE_RATE", 5))
 
 
+def _trusted_client_ip(request: Request) -> str | None:
+    """Real visitor IP sent by the web BFF, accepted only with the shared secret.
+
+    Behind Render every request arrives from the platform proxy, so equest.client.host is the
+    same for all visitors. The BFF (Vercel) knows the visitor's address and forwards it in
+    X-Wishly-Client-IP, signed by X-Wishly-Proxy-Secret. Without WISHLY_BFF_SECRET set, or with a
+    wrong secret, the header is ignored so a direct caller cannot pick its own rate-limit bucket.
+    """
+    secret = (os.environ.get("WISHLY_BFF_SECRET") or "").strip()
+    if len(secret) < 16:
+        return None
+    sent = request.headers.get("x-wishly-proxy-secret") or ""
+    if not hmac.compare_digest(sent.encode(), secret.encode()):
+        return None
+    try:
+        return str(ipaddress.ip_address((request.headers.get("x-wishly-client-ip") or "").strip()))
+    except ValueError:
+        return None
 def _client_key(request: Request, bucket: str) -> str:
-    host = request.client.host if request.client else "unknown"
+    host = _trusted_client_ip(request) or (request.client.host if request.client else "unknown")
     return f"{bucket}:{host}"
 
 
