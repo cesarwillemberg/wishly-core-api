@@ -1,5 +1,7 @@
 import hashlib
+import logging
 import sqlite3
+from dataclasses import replace
 from datetime import datetime, timezone
 
 import pytest
@@ -1973,9 +1975,7 @@ def test_scrape_attempts_are_recorded_for_create_refresh_cache_and_cron(client, 
 
     def fake(url, **kwargs):
         calls.append(kwargs)
-        result = _ok(url)
-        result.kind, result.reason, result.via = "ok", "json-ld", "curl_cffi"
-        return result
+        return replace(_ok(url), kind="ok", reason="json-ld", via="curl_cffi")
 
     monkeypatch.setattr("app.main.extract_product", fake)
     monkeypatch.setattr("app.main.ensure_public_url", lambda url: url)
@@ -2173,3 +2173,46 @@ def test_scrape_attempts_migration_upgrades_and_downgrades(tmp_path, monkeypatch
     assert version == "011_subcategories"
     command.upgrade(cfg, "head")
     assert state()[2] == "012_scrape_attempts"
+
+
+# --- Role values and best-effort e-mail logs ---
+
+
+def test_invite_role_is_normalized_and_bad_values_answer_400_in_portuguese():
+    from fastapi import HTTPException
+
+    from app.main import _clean_invite_role
+
+    assert _clean_invite_role(" Editor ") == "editor"
+    assert _clean_invite_role("VIEWER") == "viewer"
+    for value in ("owner", "", "admin"):
+        with pytest.raises(HTTPException) as raised:
+            _clean_invite_role(value)
+        assert raised.value.status_code == 400
+        assert raised.value.detail == "Escolha Pode editar ou Só pode ver."
+
+
+def test_price_email_failure_logs_the_account_not_the_address(monkeypatch, caplog):
+    import httpx
+
+    from app.main import _send_price_email
+
+    monkeypatch.setenv("RESEND_API_KEY", "test-resend-key")
+    monkeypatch.setenv("WISHLY_EMAIL_FROM", "Wishly <alertas@example.com>")
+
+    def broken(*args, **kwargs):
+        raise httpx.ConnectError("resend is down")
+
+    monkeypatch.setattr(httpx, "post", broken)
+    with caplog.at_level(logging.INFO, logger="wishly.api"):
+        _send_price_email("pessoa@example.com", "O preço caiu", "TV baixou 10.00.", user_id="user-123")
+    assert "user=user-123" in caplog.text
+    assert "ConnectError" in caplog.text
+    assert "pessoa@example.com" not in caplog.text
+
+    caplog.clear()
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: httpx.Response(422, json={"message": "invalid"}))
+    with caplog.at_level(logging.INFO, logger="wishly.api"):
+        _send_price_email("pessoa@example.com", "O preço caiu", "TV baixou 10.00.", user_id="user-123")
+    assert "http=422" in caplog.text
+    assert "pessoa@example.com" not in caplog.text

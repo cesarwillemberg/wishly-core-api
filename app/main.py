@@ -163,6 +163,12 @@ class PasswordChange(BaseModel):
     new_password: str
 
 
+# Roles on a list. Request bodies keep `role: str` and go through _clean_invite_role, so a bad
+# value answers 400 with the pt-BR message the clients show instead of Pydantic's 422.
+Role = Literal["owner", "editor", "viewer"]
+InviteRole = Literal["editor", "viewer"]
+
+
 class MemberBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
     email: str
@@ -174,7 +180,7 @@ class InviteMember(BaseModel):
     email: str
     label: str
     initials: str
-    role: Literal["owner", "editor", "viewer"]
+    role: Role
     has_avatar: bool
     avatar_at: str | None
 
@@ -182,7 +188,7 @@ class InviteMember(BaseModel):
 class EmailInvite(BaseModel):
     id: str
     email: str
-    role: Literal["editor", "viewer"]
+    role: InviteRole
     expires_at: str
     status: Literal["pending", "failed"]
     created_at: str
@@ -216,7 +222,7 @@ class InvitePreview(BaseModel):
     kind: Literal["link", "email"]
     list_id: str
     list_name: str
-    role: Literal["editor", "viewer"]
+    role: InviteRole
     expires_at: str | None
 
 
@@ -468,17 +474,18 @@ def _auth_payload(user: dict) -> dict:
     }
 
 
-_ROLE_RANK = {"viewer": 1, "editor": 2, "owner": 3}
+_ROLE_RANK: dict[Role, int] = {"viewer": 1, "editor": 2, "owner": 3}
+_INVITE_ROLES: dict[str, InviteRole] = {"editor": "editor", "viewer": "viewer"}
 
 
-def _clean_invite_role(value: str) -> str:
-    role = (value or "").strip().lower()
-    if role not in {"editor", "viewer"}:
+def _clean_invite_role(value: str) -> InviteRole:
+    role = _INVITE_ROLES.get((value or "").strip().lower())
+    if role is None:
         raise HTTPException(400, "Escolha Pode editar ou Só pode ver.")
     return role
 
 
-def _access(list_id: str, user: dict, minimum: str = "viewer") -> dict:
+def _access(list_id: str, user: dict, minimum: Role = "viewer") -> dict:
     found = db.get_list_for_member(list_id, user["id"])
     if found is None:
         raise HTTPException(404, "Lista não encontrada.")
@@ -487,7 +494,7 @@ def _access(list_id: str, user: dict, minimum: str = "viewer") -> dict:
     return found
 
 
-def _access_item(item_id: str, user: dict, minimum: str = "editor") -> dict:
+def _access_item(item_id: str, user: dict, minimum: Role = "editor") -> dict:
     item = db.get_item(item_id)
     if item is None:
         raise HTTPException(404, "Item não encontrado.")
@@ -495,7 +502,7 @@ def _access_item(item_id: str, user: dict, minimum: str = "editor") -> dict:
     return item
 
 
-def _require_category(category_id: str, user: dict, minimum: str = "editor") -> dict:
+def _require_category(category_id: str, user: dict, minimum: Role = "editor") -> dict:
     category = db.get_category(category_id)
     if category is None:
         raise HTTPException(404, "Categoria não encontrada.")
@@ -580,7 +587,7 @@ def _attempt_domain(url: str) -> str:
 
 def _record_attempt(
     url: str,
-    trigger: str,
+    trigger: db.AttemptTrigger,
     extracted: Extracted | None,
     started: float,
     *,
@@ -763,10 +770,11 @@ def _note_price_change(item: dict) -> None:
     for person in db.editors_of_list(item["list_id"]):
         db.add_notification(person["id"], "price_drop", title, body, item_id=item["id"], list_id=item["list_id"])
         if person["email_price_alerts"]:
-            _send_price_email(person["email"], title, body)
+            _send_price_email(person["email"], title, body, user_id=person["id"])
 
 
-def _send_price_email(email: str, title: str, body: str) -> None:
+def _send_price_email(email: str, title: str, body: str, *, user_id: str) -> None:
+    """Best effort. Logs carry the account id, never the address."""
     key = (os.environ.get("RESEND_API_KEY") or "").strip()
     sender = (os.environ.get("WISHLY_EMAIL_FROM") or "").strip()
     if not key or not sender:
@@ -774,17 +782,20 @@ def _send_price_email(email: str, title: str, body: str) -> None:
     try:
         import httpx
 
-        httpx.post(
+        response = httpx.post(
             "https://api.resend.com/emails",
             headers={"Authorization": f"Bearer {key}"},
             json={"from": sender, "to": [email], "subject": title, "text": body},
             timeout=10,
         )
-    except Exception:
-        logger.info("price email failed for %s", email)
+    except Exception as exc:
+        logger.info("price email failed user=%s err=%s", user_id, type(exc).__name__)
+        return
+    if response.status_code >= 400:
+        logger.info("price email failed user=%s http=%s", user_id, response.status_code)
 
 
-def _send_invitation_email(email: str, *, list_name: str, role: str, token: str) -> None:
+def _send_invitation_email(email: str, *, list_name: str, role: InviteRole, token: str) -> None:
     key = (os.environ.get("RESEND_API_KEY") or "").strip()
     sender = (os.environ.get("WISHLY_EMAIL_FROM") or "").strip()
     if not key or not sender:
