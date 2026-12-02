@@ -257,6 +257,53 @@ def test_mercadolivre_verification_page():
     assert "Mercado Livre" in (result.message or "")
 
 
+def test_mercadolivre_challenge_page_is_a_block_without_the_logo():
+    # Real reCAPTCHA interstitial served with HTTP 200 at the product URL; its og:image is the store logo.
+    url = "https://www.mercadolivre.com.br/amazon-kindle-paperwhite/p/MLB25909879"
+    result = extract_html(_html("mercadolivre_challenge.html"), url, status=200, final_url=url)
+    assert result.status == "failed"
+    assert result.image_url is None
+    assert result.image_source is None
+    assert result.title is None
+    assert (result.scrape_error or "").startswith("blocked reason=mercadolivre-challenge")
+    assert "Mercado Livre" in (result.message or "")
+
+
+def test_akamai_challenge_page_with_http_200_is_a_block():
+    url = "https://www.magazineluiza.com.br/kindle/p/238872100"
+    result = extract_html(_html("magalu_challenge.html"), url, status=200, final_url=url)
+    assert result.status == "failed"
+    assert result.image_url is None
+    assert result.message == BLOCKED_MESSAGE
+    assert (result.scrape_error or "").startswith("blocked reason=akamai-challenge")
+
+
+def test_challenge_page_with_http_200_retries_through_the_proxy(monkeypatch):
+    from app.fetch import FetchResult
+
+    monkeypatch.setattr("app.extractor.fetch_kabum_product", lambda url: (None, ""))
+    monkeypatch.setattr(
+        "app.extractor.fetch_html",
+        lambda url, timeout=10: FetchResult(True, url, url, 200, _html("mercadolivre_challenge.html"), None, "curl_cffi"),
+    )
+    page = """<html><head>
+      <title>Kindle Paperwhite | Mercado Livre</title>
+      <meta property="product:price:amount" content="899.00">
+      <meta property="og:image" content="https://http2.mlstatic.com/D_NQ_NP_kindle-O.webp">
+    </head></html>"""
+    calls = {"n": 0}
+
+    def proxy(url, timeout=20):
+        calls["n"] += 1
+        return FetchResult(True, url, url, 200, page, None, "proxy")
+
+    monkeypatch.setattr("app.fetch.fetch_via_proxy", proxy)
+    result = extract_product("https://www.mercadolivre.com.br/kindle/p/MLB25909879")
+    assert calls["n"] == 1
+    assert result.price == 899.00
+    assert result.image_url == "https://http2.mlstatic.com/D_NQ_NP_kindle-O.webp"
+
+
 def test_akamai_mention_inside_a_script_is_not_a_block():
     html = "<html><head><script>akamai access denied</script><title>TV AOC</title></head><body><p>Sem preço visível</p></body></html>"
     result = extract_html(html, "https://www.kabum.com.br/produto/1071513/smart-tv", status=200)

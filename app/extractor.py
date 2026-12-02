@@ -447,6 +447,13 @@ def _visible_text(soup: BeautifulSoup) -> str:
     return " ".join(chunks).lower()
 
 
+# Challenge pages answered with HTTP 200. Their og:image is the store logo, never the product.
+_CHALLENGE_MARKUP = (
+    ('class="micro-landing-container"', "mercadolivre-challenge"),
+    ('id="sec-if-cpt-container"', "akamai-challenge"),
+)
+
+
 def _classify(soup: BeautifulSoup | None, fetched: FetchResult) -> tuple[str, str]:
     final = (fetched.final_url or fetched.url or "").lower()
     if fetched.status in {401, 403, 429, 503}:
@@ -459,6 +466,9 @@ def _classify(soup: BeautifulSoup | None, fetched: FetchResult) -> tuple[str, st
     for token in ("api-services-support@amazon.com", "validatecaptcha", "opfcaptcha"):
         if token in raw:
             return "blocked", token
+    for token, reason in _CHALLENGE_MARKUP:
+        if token in raw:
+            return "blocked", reason
     visible = _visible_text(soup) if soup is not None else ""
     for token in (
         "access denied",
@@ -490,11 +500,13 @@ def _finish(draft: _Draft, fetched: FetchResult, soup: BeautifulSoup) -> Extract
     kind, reason = _classify(soup, fetched)
     if draft.price is None and kind == "blocked":
         final = (fetched.final_url or fetched.url or "").lower()
-        if "mercado" in final and "account-verification" in final:
+        if "mercado" in final and ("account-verification" in final or reason == "mercadolivre-challenge"):
             message = "O Mercado Livre pediu uma verificação de acesso e não entregou a página do produto."
         else:
             message = BLOCKED_MESSAGE
         status = "failed"
+        draft.image = None
+        draft.image_source = None
     elif draft.price is None:
         message = PARSE_MESSAGE
         status = "partial" if draft.image else "failed"
