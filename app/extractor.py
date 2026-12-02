@@ -106,7 +106,9 @@ class _Draft:
     def set_price(self, value: Any, source: str, currency: Any = None, *, br_text: bool = False) -> None:
         if self.price is not None:
             if not self.currency:
-                self.currency = normalize_currency(currency) or currency_from_text(str(value) if value is not None else "")
+                self.currency = normalize_currency(currency) or currency_from_text(
+                    str(value) if value is not None else ""
+                )
             return
         parsed = parse_price(value, br_text=br_text)
         if parsed is None:
@@ -393,7 +395,10 @@ def fetch_kabum_product(url: str) -> tuple[Extracted | None, str]:
     notes: list[str] = []
     try:
         with httpx.Client(timeout=10, follow_redirects=True, headers=headers, http2=True) as client:
-            for endpoint, parser in ((catalog, product_from_kabum_catalog), (description, product_from_kabum_description)):
+            for endpoint, parser in (
+                (catalog, product_from_kabum_catalog),
+                (description, product_from_kabum_description),
+            ):
                 response = client.get(endpoint)
                 note = f"kabum-api {endpoint.rsplit('/', 2)[-2]} http={response.status_code} len={len(response.content)} id={product_id}"
                 notes.append(note)
@@ -538,14 +543,23 @@ def _classify(soup: BeautifulSoup | None, fetched: FetchResult) -> tuple[Failure
     ):
         if token in visible:
             return "blocked", token
-    if fetched.html and "window.location.replace" in fetched.html and "/error/500" in fetched.html and len(fetched.html) < 2000:
+    if (
+        fetched.html
+        and "window.location.replace" in fetched.html
+        and "/error/500" in fetched.html
+        and len(fetched.html) < 2000
+    ):
         return "blocked", "amazon-error-500"
     return "parse", "no-price"
 
 
 def _scrape_note(kind: FailureKind, reason: str, fetched: FetchResult) -> str:
     final = (fetched.final_url or fetched.url or "")[:140]
-    return f"{kind} reason={reason} http={fetched.status} via={fetched.via} len={len(fetched.html or '')} final={final}"[:240]
+    return (
+        f"{kind} reason={reason} http={fetched.status} via={fetched.via} len={len(fetched.html or '')} final={final}"[
+            :240
+        ]
+    )
 
 
 def _finish(draft: _Draft, fetched: FetchResult, soup: BeautifulSoup) -> Extracted:
@@ -864,7 +878,10 @@ def _best_embedded(payload: Any) -> tuple | None:
         if isinstance(node, dict):
             score, price, currency, image = _score_embedded(node)
             joined = "/".join(path).lower()
-            if any(word in joined for word in ("recommend", "related", "breadcrumb", "review", "advert", "freight", "shipping")):
+            if any(
+                word in joined
+                for word in ("recommend", "related", "breadcrumb", "review", "advert", "freight", "shipping")
+            ):
                 score -= 6
             title = node.get("name") or node.get("title") or node.get("productName")
             if score >= 7 and (best is None or score > best[0]):

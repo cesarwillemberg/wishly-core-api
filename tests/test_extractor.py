@@ -311,7 +311,9 @@ def test_challenge_page_with_http_200_retries_through_the_proxy(monkeypatch):
     monkeypatch.setattr("app.extractor.fetch_kabum_product", lambda url: (None, ""))
     monkeypatch.setattr(
         "app.extractor.fetch_html",
-        lambda url, timeout=10: FetchResult(True, url, url, 200, _html("mercadolivre_challenge.html"), None, "curl_cffi"),
+        lambda url, timeout=10: FetchResult(
+            True, url, url, 200, _html("mercadolivre_challenge.html"), None, "curl_cffi"
+        ),
     )
     page = """<html><head>
       <title>Kindle Paperwhite | Mercado Livre</title>
@@ -363,7 +365,13 @@ def test_kabum_api_is_used_before_the_html_page(monkeypatch):
         "app.extractor.fetch_kabum_product",
         lambda url: (
             product_from_kabum_catalog(
-                {"attributes": {"title": "Smart Tv", "price_with_discount": 1788.8, "images": ["https://images.kabum.com.br/a.jpg"]}},
+                {
+                    "attributes": {
+                        "title": "Smart Tv",
+                        "price_with_discount": 1788.8,
+                        "images": ["https://images.kabum.com.br/a.jpg"],
+                    }
+                },
                 url,
             ),
             "ok kabum-api",
@@ -566,11 +574,19 @@ def test_odd_ports_and_embedded_credentials_are_rejected(monkeypatch):
 
 
 def test_local_ipv6_and_mixed_dns_answers_are_rejected(monkeypatch):
-    for url in ("http://[::1]/", "http://[fe80::1]/", "http://[fc00::1]/", "http://[::ffff:127.0.0.1]/", "http://app.localhost/"):
+    for url in (
+        "http://[::1]/",
+        "http://[fe80::1]/",
+        "http://[fc00::1]/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://app.localhost/",
+    ):
         with pytest.raises(ValueError):
             ensure_public_url(url)
     # One internal answer among public ones is enough to refuse the host.
-    _fake_dns(monkeypatch, {"rebind.example": [PUBLIC_IP, "10.0.0.8"], "loja.example": [PUBLIC_IP, "2606:4700::6810:84e5"]})
+    _fake_dns(
+        monkeypatch, {"rebind.example": [PUBLIC_IP, "10.0.0.8"], "loja.example": [PUBLIC_IP, "2606:4700::6810:84e5"]}
+    )
     with pytest.raises(ValueError, match="rede interna"):
         ensure_public_url("https://rebind.example/p")
     target = resolve_public_target("https://loja.example/p")
@@ -750,7 +766,9 @@ def test_unverified_httpx_peer_is_a_network_failure_not_a_page(monkeypatch):
 
     def client(*args, **kwargs):
         kwargs.pop("http2", None)
-        kwargs["transport"] = httpx.MockTransport(lambda request: httpx.Response(200, html="<html>" + "x" * 900 + "</html>"))
+        kwargs["transport"] = httpx.MockTransport(
+            lambda request: httpx.Response(200, html="<html>" + "x" * 900 + "</html>")
+        )
         return real_client(*args, **kwargs)
 
     monkeypatch.setattr("app.fetch.httpx.Client", client)
@@ -765,7 +783,9 @@ def test_extraction_results_are_immutable():
     result = extract_html("<html><head><title>Copo</title></head></html>", "https://loja.example/p/1")
     with pytest.raises(dataclasses.FrozenInstanceError):
         setattr(result, "price", 10.0)
-    fetched = FetchResult(True, "https://loja.example/p/1", "https://loja.example/p/1", 200, "<html></html>", None, "test")
+    fetched = FetchResult(
+        True, "https://loja.example/p/1", "https://loja.example/p/1", 200, "<html></html>", None, "test"
+    )
     with pytest.raises(dataclasses.FrozenInstanceError):
         setattr(fetched, "html", "outra")
 
@@ -917,7 +937,9 @@ def test_akamai_challenge_and_rate_limit_retry_through_the_proxy(monkeypatch):
     for status, html in ((200, _html("magalu_challenge.html")), (429, "<html><body>too many</body></html>")):
         monkeypatch.setattr(
             "app.extractor.fetch_html",
-            lambda url, timeout=10, status=status, html=html: FetchResult(True, url, url, status, html, None, "curl_cffi"),
+            lambda url, timeout=10, status=status, html=html: FetchResult(
+                True, url, url, status, html, None, "curl_cffi"
+            ),
         )
         result = extract_product(url)
         assert result.price == 799.0
@@ -951,7 +973,9 @@ class _RecordingProxyClient:
         return False
 
     def get(self, endpoint, params):
-        _RecordingProxyClient.calls.append({"endpoint": endpoint, "params": dict(params), "timeout": self.kwargs.get("timeout")})
+        _RecordingProxyClient.calls.append(
+            {"endpoint": endpoint, "params": dict(params), "timeout": self.kwargs.get("timeout")}
+        )
         status, body = _RecordingProxyClient.answer
         if status is None:
             raise httpx.ConnectError(f"failed {endpoint}?api_key={params.get('api_key')}")
@@ -1014,7 +1038,9 @@ def test_blocked_store_reads_through_scraperapi_without_leaking_the_key(monkeypa
     monkeypatch.setattr("app.extractor.fetch_kabum_product", lambda url: (None, "kabum-api products http=403"))
     monkeypatch.setattr(
         "app.extractor.fetch_html",
-        lambda url, timeout=10: FetchResult(True, url, url, 403, "<html><title>Access Denied</title></html>", None, "curl_cffi"),
+        lambda url, timeout=10: FetchResult(
+            True, url, url, 403, "<html><title>Access Denied</title></html>", None, "curl_cffi"
+        ),
     )
     page = (
         b"<html><head><title>Smart TV 50 | KaBuM!</title>"

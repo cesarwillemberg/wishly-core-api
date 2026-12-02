@@ -863,7 +863,9 @@ def get_list_for_member(list_id: str, user_id: str) -> ListSummary | None:
         if row is None:
             return None
         ids = [list_id]
-        return _summary(row, row["member_role"], _counts_for(conn, ids), _totals_for(conn, ids), _members_for(conn, ids))
+        return _summary(
+            row, row["member_role"], _counts_for(conn, ids), _totals_for(conn, ids), _members_for(conn, ids)
+        )
 
 
 def get_owned_list(list_id: str, user_id: str) -> ListSummary | None:
@@ -1746,7 +1748,10 @@ def price_history(item_id: str) -> list[PricePoint]:
             "SELECT price, currency, checked_at FROM price_history WHERE item_id = ? ORDER BY checked_at ASC",
             (item_id,),
         ).fetchall()
-    return [{"price": round(float(row["price"]), 2), "currency": row["currency"], "checked_at": row["checked_at"]} for row in rows]
+    return [
+        {"price": round(float(row["price"]), 2), "currency": row["currency"], "checked_at": row["checked_at"]}
+        for row in rows
+    ]
 
 
 def history_for_items(item_ids: list[str]) -> dict[str, list[PricePoint]]:
@@ -1945,7 +1950,9 @@ def editors_of_list(list_id: str) -> list[Editor]:
     ]
 
 
-def add_notification(user_id: str, kind: str, title: str, body: str, *, item_id: str | None, list_id: str | None) -> None:
+def add_notification(
+    user_id: str, kind: str, title: str, body: str, *, item_id: str | None, list_id: str | None
+) -> None:
     with connect() as conn:
         conn.execute(
             """

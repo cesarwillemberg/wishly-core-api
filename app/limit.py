@@ -82,6 +82,7 @@ def _forwarded_client(request: Request) -> tuple[str | None, str]:
 def _trusted_client_ip(request: Request) -> str | None:
     return _forwarded_client(request)[0]
 
+
 def _client_key(request: Request, bucket: str) -> str:
     return f"{bucket}:{_client_id(request)[0]}"
 
