@@ -1,20 +1,46 @@
+import logging
+import socket
 from pathlib import Path
 
+import httpx
 import pytest
 
+from app import fetch as fetch_module
 from app.extractor import (
     BLOCKED_MESSAGE,
+    NOT_FOUND_MESSAGE,
     PARSE_MESSAGE,
+    RATE_LIMITED_MESSAGE,
+    TIMEOUT_MESSAGE,
     clean_product_title,
     extract_html,
     extract_product,
     fallback_product_name,
     is_block_title,
+    kabum_product_id,
     parse_price,
     product_from_kabum_catalog,
 )
-from app.fetch import fetch_via_proxy, proxy_targets
-from app.fetch import ensure_public_url
+from app.fetch import (
+    MAX_HTML_BYTES,
+    MAX_HTML_CHARS,
+    MAX_IMAGE_BYTES,
+    TIMEOUT_ERROR,
+    FetchResult,
+    TooManyRedirects,
+    _amazon_host,
+    _check_httpx_peer,
+    _curl_hop,
+    _curl_pin,
+    _Hop,
+    _read_limited,
+    ensure_public_url,
+    fetch_via_proxy,
+    follow_redirects,
+    host_matches,
+    proxy_targets,
+    resolve_public_target,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -501,3 +527,485 @@ def test_private_urls_are_rejected():
     ):
         with pytest.raises(ValueError):
             ensure_public_url(url)
+
+
+# --- Link rules, redirects and byte limits (no network: DNS and transports are faked) ---
+
+PUBLIC_IP = "93.184.215.14"
+
+
+def _fake_dns(monkeypatch, table: dict[str, list[str]]) -> None:
+    def getaddrinfo(host, port, *args, **kwargs):
+        if host not in table:
+            raise socket.gaierror(f"unknown host {host}")
+        return [
+            (socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 0))
+            for ip in table[host]
+        ]
+
+    monkeypatch.setattr("app.fetch.socket.getaddrinfo", getaddrinfo)
+
+
+def test_odd_ports_and_embedded_credentials_are_rejected(monkeypatch):
+    _fake_dns(monkeypatch, {"loja.example": [PUBLIC_IP]})
+    assert ensure_public_url("https://loja.example/p/1") == "https://loja.example/p/1"
+    assert ensure_public_url("https://loja.example:443/p/1") == "https://loja.example:443/p/1"
+    assert ensure_public_url("http://loja.example:80/p/1") == "http://loja.example:80/p/1"
+    for url in ("https://loja.example:8080/p/1", "http://loja.example:22/", "https://loja.example:99999/"):
+        with pytest.raises(ValueError, match="sem porta especial"):
+            ensure_public_url(url)
+    for url in ("https://a:b@loja.example/x", "https://admin@loja.example/x"):
+        with pytest.raises(ValueError, match="usuário e senha"):
+            ensure_public_url(url)
+
+
+def test_local_ipv6_and_mixed_dns_answers_are_rejected(monkeypatch):
+    for url in ("http://[::1]/", "http://[fe80::1]/", "http://[fc00::1]/", "http://[::ffff:127.0.0.1]/", "http://app.localhost/"):
+        with pytest.raises(ValueError):
+            ensure_public_url(url)
+    # One internal answer among public ones is enough to refuse the host.
+    _fake_dns(monkeypatch, {"rebind.example": [PUBLIC_IP, "10.0.0.8"], "loja.example": [PUBLIC_IP, "2606:4700::6810:84e5"]})
+    with pytest.raises(ValueError, match="rede interna"):
+        ensure_public_url("https://rebind.example/p")
+    target = resolve_public_target("https://loja.example/p")
+    assert target.host == "loja.example"
+    assert target.port == 443
+    assert set(target.ips) == {PUBLIC_IP, "2606:4700::6810:84e5"}
+
+
+def test_store_domains_match_on_label_boundaries():
+    assert host_matches("www.amazon.com.br", "amazon.com.br")
+    assert host_matches("AMAZON.COM.", "amazon.com")
+    assert not host_matches("amazon.evil.com", "amazon.com")
+    assert not host_matches("evilamazon.com", "amazon.com")
+    assert _amazon_host("https://www.amazon.com.br/dp/B09B8XVSDP")
+    assert _amazon_host("https://amazon.de/dp/1")
+    assert not _amazon_host("https://amazon.evil.com/dp/1")
+    assert not _amazon_host("https://www.amazon.com.br.evil.com/dp/1")
+    assert kabum_product_id("https://www.kabum.com.br/produto/953110/ps5") == "953110"
+    assert kabum_product_id("https://kabum.evil.com/produto/953110/ps5") is None
+    assert kabum_product_id("https://www.kabum.com.br.evil.com/produto/953110") is None
+
+
+def _hop(url, status=200, location=None, body=b"<html>ok</html>"):
+    return _Hop(url, status, {"location": location} if location else {}, body)
+
+
+def test_redirect_to_an_internal_address_stops_before_the_second_request(monkeypatch):
+    _fake_dns(monkeypatch, {"loja.example": [PUBLIC_IP]})
+    seen = []
+
+    def get_once(url, target):
+        seen.append(url)
+        return _hop(url, 302, "http://169.254.169.254/latest/meta-data/")
+
+    with pytest.raises(ValueError, match="rede interna"):
+        follow_redirects(get_once, "https://loja.example/p/1")
+    assert seen == ["https://loja.example/p/1"]
+
+
+def test_redirect_to_an_odd_port_is_refused(monkeypatch):
+    _fake_dns(monkeypatch, {"loja.example": [PUBLIC_IP]})
+    seen = []
+
+    def get_once(url, target):
+        seen.append(url)
+        return _hop(url, 301, "https://loja.example:6379/")
+
+    with pytest.raises(ValueError, match="sem porta especial"):
+        follow_redirects(get_once, "https://loja.example/p/1")
+    assert len(seen) == 1
+
+
+def test_redirects_resolve_relative_locations_and_stop_after_five(monkeypatch):
+    _fake_dns(monkeypatch, {"loja.example": [PUBLIC_IP], "cdn.example": [PUBLIC_IP]})
+    seen = []
+
+    def get_once(url, target):
+        seen.append((url, target.host))
+        if url.endswith("/p/1"):
+            return _hop(url, 301, "/p/2")
+        if url.endswith("/p/2"):
+            return _hop(url, 307, "https://cdn.example/p/3")
+        return _hop(url, 200, body=b"<html>final</html>")
+
+    final = follow_redirects(get_once, "https://loja.example/p/1")
+    assert final.url == "https://cdn.example/p/3"
+    assert final.body == b"<html>final</html>"
+    assert seen == [
+        ("https://loja.example/p/1", "loja.example"),
+        ("https://loja.example/p/2", "loja.example"),
+        ("https://cdn.example/p/3", "cdn.example"),
+    ]
+
+    loops = []
+
+    def endless(url, target):
+        loops.append(url)
+        return _hop(url, 302, f"/hop/{len(loops)}")
+
+    with pytest.raises(TooManyRedirects):
+        follow_redirects(endless, "https://loja.example/start")
+    assert len(loops) == 6
+
+
+def test_read_limited_cuts_the_body():
+    assert _read_limited([b"aaaa", b"", b"bbbb"], 6) == (b"aaaabb", True)
+    assert _read_limited([b"aaaa", b"bbbb"], 8) == (b"aaaabbbb", False)
+
+
+def test_curl_hop_pins_checked_addresses_and_refuses_an_internal_peer():
+    from curl_cffi import CurlOpt
+
+    target = fetch_module.PublicTarget("loja.example", 443, (PUBLIC_IP, "2606:4700::1"))
+    assert _curl_pin(target) == f"loja.example:443:{PUBLIC_IP},[2606:4700::1]"
+
+    class Response:
+        status_code = 200
+        headers = {"content-type": "text/html"}
+
+        def __init__(self, ip):
+            self.primary_ip = ip
+            self.closed = False
+
+        def iter_content(self):
+            yield b"<html>" + b"x" * 10 + b"</html>"
+
+        def close(self):
+            self.closed = True
+
+    class Session:
+        def __init__(self, ip):
+            self.ip = ip
+            self.curl_options = None
+            self.calls = []
+            self.response = None
+
+        def get(self, url, **kwargs):
+            self.calls.append(kwargs)
+            self.response = Response(self.ip)
+            return self.response
+
+    good = Session(PUBLIC_IP)
+    hop = _curl_hop(good, "chrome131", {}, 5, 100)("https://loja.example/p", target)
+    assert hop.body.startswith(b"<html>")
+    assert good.curl_options == {CurlOpt.RESOLVE: [f"loja.example:443:{PUBLIC_IP},[2606:4700::1]"]}
+    assert good.calls[0]["allow_redirects"] is False
+    assert good.calls[0]["stream"] is True
+    assert good.response.closed
+
+    bad = Session("10.1.2.3")
+    with pytest.raises(ValueError, match="rede interna"):
+        _curl_hop(bad, "chrome131", {}, 5, 100)("https://loja.example/p", target)
+    assert bad.response.closed
+
+
+def test_httpx_peer_check_refuses_an_internal_address():
+    class Stream:
+        def __init__(self, address):
+            self.address = address
+
+        def get_extra_info(self, name):
+            return self.address if name == "server_addr" else None
+
+    class Response:
+        def __init__(self, address):
+            self.extensions = {"network_stream": Stream(address)}
+
+    _check_httpx_peer(Response((PUBLIC_IP, 443)), "loja.example")
+    with pytest.raises(ValueError, match="rede interna"):
+        _check_httpx_peer(Response(("127.0.0.1", 443)), "loja.example")
+
+
+def _mock_httpx(monkeypatch, handler):
+    real_client = httpx.Client
+
+    def client(*args, **kwargs):
+        kwargs.pop("http2", None)
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr("app.fetch.httpx.Client", client)
+
+
+def test_httpx_follows_checked_redirects_and_cuts_huge_pages(monkeypatch):
+    _fake_dns(monkeypatch, {"loja.example": [PUBLIC_IP]})
+    requested = []
+    huge = b"<html><body>" + b"a" * (MAX_HTML_BYTES + 500_000) + b"</body></html>"
+
+    def handler(request):
+        requested.append(str(request.url))
+        if request.url.path == "/p/1":
+            return httpx.Response(301, headers={"location": "/p/2"})
+        if request.url.path == "/p/2":
+            return httpx.Response(200, headers={"content-type": "text/html"}, content=huge)
+        if request.url.path == "/to-internal":
+            return httpx.Response(302, headers={"location": "http://10.0.0.5/admin"})
+        return httpx.Response(404)
+
+    _mock_httpx(monkeypatch, handler)
+    result = fetch_module._with_httpx("https://loja.example/p/1", 5)
+    assert result.status == 200
+    assert result.final_url == "https://loja.example/p/2"
+    assert len(result.html) == MAX_HTML_CHARS
+    assert requested == ["https://loja.example/p/1", "https://loja.example/p/2"]
+
+    requested.clear()
+    with pytest.raises(ValueError, match="rede interna"):
+        fetch_module._with_httpx("https://loja.example/to-internal", 5)
+    assert requested == ["https://loja.example/to-internal"]
+
+
+def test_image_download_stops_at_the_size_limit(monkeypatch):
+    _fake_dns(monkeypatch, {"img.example": [PUBLIC_IP]})
+    monkeypatch.setattr("app.fetch._image_via_curl", lambda url, headers, timeout: (None, None))
+    streamed = {"bytes": 0}
+
+    def chunks():
+        for _ in range(12):
+            streamed["bytes"] += 1_000_000
+            yield b"\xff" * 1_000_000
+
+    def handler(request):
+        if request.url.path == "/small.jpg":
+            return httpx.Response(200, headers={"content-type": "image/jpeg"}, content=b"\xff\xd8\xff\xe0small")
+        return httpx.Response(200, headers={"content-type": "image/jpeg"}, content=chunks())
+
+    _mock_httpx(monkeypatch, handler)
+    content, media = fetch_module.fetch_image("https://img.example/small.jpg", referer=None)
+    assert media == "image/jpeg"
+    assert content.startswith(b"\xff\xd8\xff")
+    with pytest.raises(RuntimeError, match="too large"):
+        fetch_module.fetch_image("https://img.example/huge.jpg", referer=None)
+    assert streamed["bytes"] <= MAX_IMAGE_BYTES + 1_000_000
+
+
+# --- Failure classes ---
+
+
+def test_missing_page_is_not_found_without_the_store_logo():
+    url = "https://www.loja.example/produto/saiu-de-linha"
+    result = extract_html(_html("store_404.html"), url, status=404, final_url=url)
+    assert result.status == "failed"
+    assert result.kind == "not_found"
+    assert result.message == NOT_FOUND_MESSAGE
+    assert result.image_url is None
+    assert (result.scrape_error or "").startswith("not_found reason=http-404")
+
+
+def test_rate_limit_and_timeout_have_their_own_retry_messages(monkeypatch):
+    url = "https://www.loja.example/produto/1"
+    limited = extract_html("<html><title>Too Many Requests</title><body>slow down</body></html>", url, status=429)
+    assert limited.kind == "rate_limited"
+    assert limited.message == RATE_LIMITED_MESSAGE
+    assert "Tentar de novo" in RATE_LIMITED_MESSAGE
+    assert "Tentar de novo" in TIMEOUT_MESSAGE
+    assert "bloque" not in RATE_LIMITED_MESSAGE.lower()
+
+    monkeypatch.setattr("app.extractor.fetch_kabum_product", lambda url: (None, ""))
+    monkeypatch.setattr(
+        "app.extractor.fetch_html",
+        lambda url, timeout=10: FetchResult(False, url, url, None, "", TIMEOUT_ERROR, "curl_cffi"),
+    )
+    called = []
+    monkeypatch.setattr("app.fetch.fetch_via_proxy", lambda url, timeout=None: called.append(url))
+    slow = extract_product(url)
+    assert slow.kind == "timeout"
+    assert slow.status == "failed"
+    assert slow.message == TIMEOUT_MESSAGE
+    assert called == []
+
+
+def test_magalu_403_page_is_a_block():
+    url = "https://www.magazineluiza.com.br/kindle/p/238872100"
+    result = extract_html(_html("magalu_blocked_403.html"), url, status=403, final_url=url)
+    assert result.kind == "blocked"
+    assert result.message == BLOCKED_MESSAGE
+    assert result.image_url is None
+
+
+def test_cloudflare_interstitial_is_a_block_but_its_probe_script_is_not():
+    url = "https://www.pichau.com.br/produto/1"
+    interstitial = (
+        "<html><head><title>Just a moment...</title></head><body>"
+        "<script>window._cf_chl_opt={cvId:'3'};</script></body></html>"
+    )
+    blocked = extract_html(interstitial, url, status=200)
+    assert blocked.kind == "blocked"
+    assert blocked.message == BLOCKED_MESSAGE
+    normal = (
+        "<html><head><title>Placa de vídeo | Pichau</title>"
+        '<meta property="product:price:amount" content="2999.90">'
+        '<meta property="og:image" content="https://media.pichau.com.br/placa.jpg">'
+        '</head><body><script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></body></html>'
+    )
+    ok = extract_html(normal, url, status=200)
+    assert ok.status == "ok"
+    assert ok.price == 2999.90
+    assert ok.currency == "BRL"
+
+
+def test_akamai_challenge_and_rate_limit_retry_through_the_proxy(monkeypatch):
+    monkeypatch.setattr("app.extractor.fetch_kabum_product", lambda url: (None, ""))
+    page = """<html><head><title>Kindle | Magazine Luiza</title>
+      <meta property="product:price:amount" content="799.00">
+      <meta property="og:image" content="https://a-static.mlcdn.com.br/kindle.jpg">
+    </head></html>"""
+    calls = []
+
+    def proxy(url, timeout=None):
+        calls.append(url)
+        return FetchResult(True, url, url, 200, page, None, "scraperapi")
+
+    monkeypatch.setattr("app.fetch.fetch_via_proxy", proxy)
+    url = "https://www.magazineluiza.com.br/kindle/p/238872100"
+    for status, html in ((200, _html("magalu_challenge.html")), (429, "<html><body>too many</body></html>")):
+        monkeypatch.setattr(
+            "app.extractor.fetch_html",
+            lambda url, timeout=10, status=status, html=html: FetchResult(True, url, url, status, html, None, "curl_cffi"),
+        )
+        result = extract_product(url)
+        assert result.price == 799.0
+        assert result.proxy_used is True
+        assert (result.scrape_error or "").endswith("via-proxy")
+    assert len(calls) == 2
+
+    calls.clear()
+    skipped = extract_product(url, allow_proxy=False)
+    assert calls == []
+    assert skipped.kind == "rate_limited"
+    assert skipped.proxy_used is False
+
+
+# --- ScraperAPI ---
+
+
+class _RecordingProxyClient:
+    """Stands in for httpx.Client in fetch_via_proxy and answers like the proxy would."""
+
+    calls: list = []
+    answer: tuple = (200, b"")
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def get(self, endpoint, params=None):
+        _RecordingProxyClient.calls.append({"endpoint": endpoint, "params": dict(params or {}), "timeout": self.kwargs.get("timeout")})
+        status, content = _RecordingProxyClient.answer
+        if status is None:
+            raise httpx.ConnectError(f"failed {endpoint}?api_key={params.get('api_key')}")
+
+        class Response:
+            url = f"{endpoint}?api_key={params.get('api_key')}&url={params['url']}"
+            status_code = status
+            headers = {"content-type": "text/html"}
+
+        Response.content = content
+        return Response()
+
+
+def _proxy_client(monkeypatch, status, content):
+    _RecordingProxyClient.calls = []
+    _RecordingProxyClient.answer = (status, content)
+    monkeypatch.setattr("app.fetch.httpx.Client", _RecordingProxyClient)
+
+
+def test_scraperapi_max_cost_follows_the_chosen_options(monkeypatch):
+    monkeypatch.delenv("WISHLY_FETCH_PROXY_URL", raising=False)
+    monkeypatch.delenv("SCRAPER_API_PARAMS", raising=False)
+    monkeypatch.delenv("SCRAPER_API_MAX_COST", raising=False)
+    monkeypatch.setenv("SCRAPER_API_KEY", "chave")
+    url = "https://www.kabum.com.br/produto/1"
+    assert proxy_targets(url)[0][1]["max_cost"] == "10"
+    monkeypatch.setenv("SCRAPER_API_PARAMS", "premium=true&render=true")
+    assert proxy_targets(url)[0][1]["max_cost"] == "25"
+    monkeypatch.setenv("SCRAPER_API_PARAMS", "ultra_premium=true")
+    assert proxy_targets(url)[0][1]["max_cost"] == "30"
+    monkeypatch.setenv("SCRAPER_API_MAX_COST", "5")
+    assert proxy_targets(url)[0][1]["max_cost"] == "5"
+    monkeypatch.setenv("SCRAPER_API_MAX_COST", "0")
+    assert "max_cost" not in proxy_targets(url)[0][1]
+    monkeypatch.setenv("SCRAPER_API_MAX_COST", "muito")
+    assert proxy_targets(url)[0][1]["max_cost"] == "30"
+
+
+def test_worker_and_scraperapi_get_their_own_timeouts(monkeypatch):
+    _fake_dns(monkeypatch, {"www.kabum.com.br": [PUBLIC_IP]})
+    monkeypatch.setenv("WISHLY_FETCH_PROXY_URL", "https://wishly.example.workers.dev")
+    monkeypatch.setenv("SCRAPER_API_KEY", "chave")
+    monkeypatch.delenv("SCRAPER_API_TIMEOUT", raising=False)
+    _proxy_client(monkeypatch, 403, b"<html>Access Denied</html>")
+    fetch_via_proxy("https://www.kabum.com.br/produto/1")
+    assert [call["timeout"] for call in _RecordingProxyClient.calls] == [20.0, 65.0]
+    monkeypatch.setenv("SCRAPER_API_TIMEOUT", "30")
+    _RecordingProxyClient.calls = []
+    fetch_via_proxy("https://www.kabum.com.br/produto/1")
+    assert _RecordingProxyClient.calls[1]["timeout"] == 30.0
+
+
+def test_blocked_store_reads_through_scraperapi_without_leaking_the_key(monkeypatch, caplog):
+    key = "CHAVE-SECRETA-123"
+    _fake_dns(monkeypatch, {"www.kabum.com.br": [PUBLIC_IP]})
+    monkeypatch.delenv("WISHLY_FETCH_PROXY_URL", raising=False)
+    monkeypatch.delenv("SCRAPER_API_PARAMS", raising=False)
+    monkeypatch.delenv("SCRAPER_API_MAX_COST", raising=False)
+    monkeypatch.setenv("SCRAPER_API_KEY", key)
+    monkeypatch.setattr("app.extractor.fetch_kabum_product", lambda url: (None, "kabum-api products http=403"))
+    monkeypatch.setattr(
+        "app.extractor.fetch_html",
+        lambda url, timeout=10: FetchResult(True, url, url, 403, "<html><title>Access Denied</title></html>", None, "curl_cffi"),
+    )
+    page = (
+        b"<html><head><title>Smart TV 50 | KaBuM!</title>"
+        b'<meta property="product:price:amount" content="1788.80">'
+        b'</head><body><img class="produto" src="/fotos/tv-gg.jpg">' + b"x" * 900 + b"</body></html>"
+    )
+    _proxy_client(monkeypatch, 200, page)
+    url = "https://www.kabum.com.br/produto/1071513/smart-tv"
+    with caplog.at_level(logging.INFO):
+        result = extract_product(url)
+    assert result.price == 1788.8
+    assert result.currency == "BRL"
+    assert result.image_url == "https://www.kabum.com.br/fotos/tv-gg.jpg"
+    assert result.final_url == url
+    assert result.via == "scraperapi"
+    assert result.proxy_used is True
+    assert (result.scrape_error or "").endswith("via-proxy")
+    assert _RecordingProxyClient.calls[0]["params"]["max_cost"] == "10"
+    assert key not in (result.scrape_error or "")
+    assert key not in (result.final_url or "")
+    assert key not in caplog.text
+
+    caplog.clear()
+    _proxy_client(monkeypatch, None, b"")
+    with caplog.at_level(logging.INFO):
+        failed = extract_product(url)
+    assert failed.kind == "blocked"
+    assert key not in caplog.text
+    assert key not in (failed.scrape_error or "")
+
+
+def test_scraperapi_max_cost_refusal_stays_blocked(monkeypatch, caplog):
+    _fake_dns(monkeypatch, {"www.magazineluiza.com.br": [PUBLIC_IP]})
+    monkeypatch.delenv("WISHLY_FETCH_PROXY_URL", raising=False)
+    monkeypatch.setenv("SCRAPER_API_KEY", "chave")
+    monkeypatch.setattr(
+        "app.extractor.fetch_html",
+        lambda url, timeout=10: FetchResult(True, url, url, 200, _html("magalu_challenge.html"), None, "httpx"),
+    )
+    refusal = b"This request exceeds your max_cost. You can view the cost per request in your response header."
+    _proxy_client(monkeypatch, 403, refusal)
+    with caplog.at_level(logging.WARNING):
+        result = extract_product("https://www.magazineluiza.com.br/kindle/p/238872100")
+    assert result.status == "failed"
+    assert result.kind == "blocked"
+    assert result.message == BLOCKED_MESSAGE
+    assert result.proxy_used is True
+    assert (result.scrape_error or "").endswith("proxy-still-blocked")
+    assert "max_cost" in caplog.text
