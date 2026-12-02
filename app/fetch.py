@@ -14,7 +14,7 @@ import os
 import socket
 import zlib
 from dataclasses import dataclass
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 import httpx
 
@@ -167,11 +167,38 @@ def proxy_targets(url: str) -> list[tuple[str, dict[str, str], dict[str, str]]]:
         targets.append((worker, {"url": url}, headers))
     key = (os.environ.get("SCRAPER_API_KEY") or "").strip()
     if key:
-        targets.append(("https://api.scraperapi.com/", {"api_key": key, "url": url, "country_code": "br"}, {}))
+        params = {"api_key": key, "url": url, "country_code": "br", **_scraperapi_options()}
+        targets.append(("https://api.scraperapi.com/", params, {}))
     return targets
 
 
-def fetch_via_proxy(url: str, timeout: float = 20.0) -> FetchResult | None:
+# ScraperAPI gives up on a hard page after about 70 s, so a shorter wait throws away
+# answers that were still on their way (and, for failed pages, are not charged).
+PROXY_TIMEOUT = 65.0
+_SCRAPERAPI_FLAGS = ("premium", "ultra_premium", "render")
+
+
+def _scraperapi_options() -> dict[str, str]:
+    """Extra ScraperAPI parameters from SCRAPER_API_PARAMS, e.g. "premium=true&render=true".
+
+    Only a short list is accepted, so the variable cannot override api_key or url.
+    """
+    raw = (os.environ.get("SCRAPER_API_PARAMS") or "").strip()
+    options: dict[str, str] = {}
+    for key, value in parse_qsl(raw, keep_blank_values=False):
+        key, value = key.strip().lower(), value.strip().lower()
+        if key in _SCRAPERAPI_FLAGS and value in {"true", "false"}:
+            options[key] = value
+        elif key == "country_code" and len(value) == 2 and value.isalpha():
+            options[key] = value
+        elif key == "device_type" and value in {"desktop", "mobile"}:
+            options[key] = value
+    if options.get("ultra_premium") == "true":
+        options.pop("premium", None)
+    return options
+
+
+def fetch_via_proxy(url: str, timeout: float = PROXY_TIMEOUT) -> FetchResult | None:
     """Fetch through a Worker or ScraperAPI. Does nothing when both env vars are unset."""
     targets = proxy_targets(url)
     if not targets:
@@ -182,10 +209,14 @@ def fetch_via_proxy(url: str, timeout: float = 20.0) -> FetchResult | None:
             with httpx.Client(follow_redirects=True, timeout=timeout, headers=headers) as client:
                 response = client.get(endpoint, params=params)
         except Exception as exc:
-            logger.info("proxy failed endpoint=%s err=%s", endpoint, exc)
+            # Only the exception type: httpx messages can carry the request URL, which holds the API key.
+            logger.info("proxy failed endpoint=%s err=%s", endpoint, type(exc).__name__)
             continue
         via = "proxy" if "scraperapi.com" not in endpoint else "scraperapi"
-        last = _result_from_response(url, str(response.url), response.status_code, response.headers, response.content, via)
+        # The proxy URL has the API key in its query string and its host is not the store's, so the
+        # result keeps the store URL. That URL is the base for relative image links and is stored in
+        # scrape_error, which owners can read.
+        last = _result_from_response(url, url, response.status_code, response.headers, response.content, via)
         logger.info("proxy status=%s via=%s len=%s endpoint=%s", last.status, via, len(last.html or ""), endpoint)
         if last.status and last.status < 400 and len(last.html or "") > 800:
             return last
