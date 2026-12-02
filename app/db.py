@@ -15,6 +15,7 @@ import threading
 from contextvars import ContextVar, Token
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 logger = logging.getLogger("wishly.db")
@@ -1224,7 +1225,7 @@ def reorder_categories(list_id: str, ids: list[str], parent_id=_KEEP) -> list[di
             positions = []
             for value in sorted(int(row["position"]) for row in rows):
                 positions.append(max(value, positions[-1] + 1) if positions else value)
-        for position, category_id in zip(positions, ids):
+        for position, category_id in zip(positions, ids, strict=True):
             conn.execute(
                 "UPDATE categories SET position = ?, updated_at = ? WHERE id = ? AND list_id = ?",
                 (position, now, category_id, list_id),
@@ -1717,6 +1718,8 @@ def items_due_for_price_check(limit: int = 15) -> list[dict]:
 
 SCRAPE_ATTEMPT_DAYS = 90
 _ATTEMPT_TEXT_LIMIT = 120
+# What started a page read, as stored in scrape_attempts.trigger.
+AttemptTrigger = Literal["create", "refresh", "cron", "debug"]
 
 
 def scrape_attempt_days() -> int:
@@ -1739,7 +1742,7 @@ def _clip(value, limit: int = _ATTEMPT_TEXT_LIMIT) -> str | None:
 def record_scrape_attempt(
     *,
     domain: str,
-    trigger: str,
+    trigger: AttemptTrigger,
     item_id: str | None = None,
     status: str | None = None,
     kind: str | None = None,

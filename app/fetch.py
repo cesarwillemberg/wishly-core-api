@@ -24,10 +24,13 @@ import socket
 import zlib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urljoin, urlparse
 
 import httpx
+
+if TYPE_CHECKING:
+    from curl_cffi.requests import Session as CurlSession
 
 logger = logging.getLogger("wishly.fetch")
 
@@ -82,7 +85,11 @@ class TooManyRedirects(RuntimeError):
     """The store kept redirecting past MAX_REDIRECTS."""
 
 
-@dataclass
+class UnverifiedPeer(RuntimeError):
+    """httpx could not say which address it connected to, so the body is not read."""
+
+
+@dataclass(frozen=True)
 class FetchResult:
     ok: bool
     url: str
@@ -102,7 +109,7 @@ class PublicTarget:
     ips: tuple[str, ...]
 
 
-@dataclass
+@dataclass(frozen=True)
 class _Hop:
     url: str
     status: int
@@ -120,10 +127,17 @@ def host_matches(host: str | None, domain: str) -> bool:
     return host == domain or host.endswith("." + domain)
 
 
-def is_public_ip(value) -> bool:
+def _ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """The address when `host` is written as an IP, otherwise None."""
     try:
-        ip = ipaddress.ip_address(str(value).strip("[]").split("%", 1)[0])
+        return ipaddress.ip_address(host)
     except ValueError:
+        return None
+
+
+def is_public_ip(value: object) -> bool:
+    ip = _ip_literal(str(value).strip("[]").split("%", 1)[0])
+    if ip is None:
         return False
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
@@ -149,19 +163,19 @@ def resolve_public_target(url: str) -> PublicTarget:
     host = parsed.hostname.strip("[]").rstrip(".").lower()
     if host in {"localhost", "localhost.localdomain"} or host.endswith(".localhost") or host.endswith(".local") or host.endswith(".internal"):
         raise ValueError(_INTERNAL_MESSAGE)
-    try:
-        ips = {ipaddress.ip_address(host)}
-    except ValueError:
+    literal = _ip_literal(host)
+    if literal is not None:
+        ips = {literal}
+    else:
         try:
             infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except (socket.gaierror, UnicodeError) as exc:
             raise ValueError("Não encontramos esse endereço. Confira o link.") from exc
         ips = set()
         for info in infos:
-            try:
-                ips.add(ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]))
-            except ValueError:
-                continue
+            resolved = _ip_literal(str(info[4][0]).split("%", 1)[0])
+            if resolved is not None:
+                ips.add(resolved)
         if not ips:
             raise ValueError("Não encontramos esse endereço. Confira o link.")
     for ip in ips:
@@ -177,7 +191,7 @@ def ensure_public_url(url: str) -> str:
     return url.strip()
 
 
-def _header(headers, name: str) -> str | None:
+def _header(headers: Any, name: str) -> str | None:
     getter = getattr(headers, "get", None)
     if getter is None:
         return None
@@ -220,14 +234,6 @@ def _read_limited(chunks: Iterable[bytes], limit: int) -> tuple[bytes, bool]:
     return b"".join(parts), False
 
 
-def _is_ip_literal(host: str) -> bool:
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return True
-
-
 def _curl_pin(target: PublicTarget) -> str:
     addresses = ",".join(f"[{ip}]" if ":" in ip else ip for ip in target.ips)
     return f"{target.host}:{target.port}:{addresses}"
@@ -237,13 +243,17 @@ def _timeout_error(exc: Exception) -> bool:
     return "timeout" in type(exc).__name__.lower() or "timed out" in str(exc).lower()
 
 
-def _curl_hop(session, profile: str, headers: dict[str, str], timeout: float, limit: int):
+def _curl_hop(
+    session: CurlSession, profile: str, headers: dict[str, str], timeout: float, limit: int
+) -> Callable[[str, PublicTarget], _Hop]:
     """One curl_cffi request, pinned to the checked addresses, without following redirects."""
     from curl_cffi import CurlOpt
 
     def get_once(url: str, target: PublicTarget) -> _Hop:
         # Session.curl_options is applied on every request, so each hop gets its own pin.
-        session.curl_options = {} if _is_ip_literal(target.host) else {CurlOpt.RESOLVE: [_curl_pin(target)]}
+        # An IP written in the link needs no pin: curl connects to exactly that address.
+        ip_in_link = _ip_literal(target.host) is not None
+        session.curl_options = {} if ip_in_link else {CurlOpt.RESOLVE: [_curl_pin(target)]}
         try:
             response = session.get(
                 url,
@@ -278,21 +288,33 @@ def _curl_hop(session, profile: str, headers: dict[str, str], timeout: float, li
     return get_once
 
 
-def _check_httpx_peer(response: httpx.Response, host: str) -> None:
+def _peer_address(response: httpx.Response) -> str | None:
+    """The IP httpx connected to, or None when the transport does not say."""
     stream = response.extensions.get("network_stream")
     if stream is None:
-        # A mocked transport has no socket. The DNS check before the request still ran.
-        return
+        return None
     try:
         address = stream.get_extra_info("server_addr")
-    except Exception:
-        address = None
-    if address and not is_public_ip(address[0]):
+    except (AttributeError, OSError, TypeError) as exc:
+        logger.info("httpx could not read the server address err=%s", type(exc).__name__)
+        return None
+    if not address:
+        return None
+    return str(address[0])
+
+
+def _check_httpx_peer(response: httpx.Response, host: str) -> None:
+    """Fail closed: a body is read only after the connected address is known to be public."""
+    address = _peer_address(response)
+    if address is None:
+        logger.warning("httpx did not report the connected address for host %s", host)
+        raise UnverifiedPeer(host)
+    if not is_public_ip(address):
         logger.warning("httpx connected to non-public address for host %s", host)
         raise ValueError(_INTERNAL_MESSAGE)
 
 
-def _httpx_hop(client: httpx.Client, limit: int):
+def _httpx_hop(client: httpx.Client, limit: int) -> Callable[[str, PublicTarget], _Hop]:
     """One httpx request without following redirects. The connected address is checked before the body is read."""
 
     def get_once(url: str, target: PublicTarget) -> _Hop:
@@ -355,8 +377,8 @@ def fetch_html(url: str, timeout: float = 10.0) -> FetchResult:
         primary = FetchResult(False, url, url, None, "", TIMEOUT_ERROR, "curl_cffi")
     except TooManyRedirects:
         logger.info("curl_cffi gave up after too many redirects for %s", url)
-    except Exception:
-        logger.info("curl_cffi could not fetch %s", url)
+    except Exception as exc:
+        logger.info("curl_cffi could not fetch %s err=%s", url, type(exc).__name__)
     if primary is not None and _worth_keeping(primary) and not _looks_like_amazon_wall(primary.html):
         return _log_fetch(url, primary)
     try:
@@ -370,8 +392,8 @@ def fetch_html(url: str, timeout: float = 10.0) -> FetchResult:
     except TooManyRedirects:
         logger.info("httpx gave up after too many redirects for %s", url)
         secondary = None
-    except Exception:
-        logger.info("httpx could not fetch %s", url)
+    except Exception as exc:
+        logger.info("httpx could not fetch %s err=%s", url, type(exc).__name__)
         secondary = None
     if secondary is not None and _worth_keeping(secondary):
         return _log_fetch(url, secondary)
@@ -556,8 +578,8 @@ def _amazon_curl(url: str, timeout: float) -> FetchResult | None:
             result = _with_curl(url, timeout, profile=profile, headers=language)
         except (TimeoutError, ValueError):
             raise
-        except Exception:
-            logger.info("amazon profile %s failed for %s", profile, url)
+        except Exception as exc:
+            logger.info("amazon profile %s failed for %s err=%s", profile, url, type(exc).__name__)
             continue
         if _worth_keeping(result) and not _looks_like_amazon_wall(result.html):
             return result
@@ -620,7 +642,14 @@ def decode_body(content: bytes, content_encoding: str | None = None, charset: st
         return raw.decode("utf-8", errors="replace")
 
 
-def _result_from_response(url, final_url, status, headers, content, via) -> FetchResult:
+def _result_from_response(
+    url: str,
+    final_url: str,
+    status: int | None,
+    headers: Any,
+    content: bytes | str | None,
+    via: str,
+) -> FetchResult:
     ensure_public_url(final_url)
     ctype = ""
     if headers is not None:
@@ -654,23 +683,25 @@ def _result_from_response(url, final_url, status, headers, content, via) -> Fetc
     return FetchResult(True, url, final_url, status, html, None, via)
 
 
-def _image_via_curl(url, headers, timeout):
+def _image_via_curl(url: str, headers: dict[str, str], timeout: float) -> tuple[bytes | None, str | None]:
     try:
         from curl_cffi import requests as creq
 
         with creq.Session() as session:
             # One byte over the limit is enough for fetch_image to refuse the image.
             hop = follow_redirects(_curl_hop(session, "chrome131", headers, timeout, MAX_IMAGE_BYTES + 1), url)
-    except Exception:
+    except Exception as exc:
+        logger.info("image via curl_cffi failed err=%s", type(exc).__name__)
         return None, None
     return hop.body, _header(hop.headers, "content-type") or ""
 
 
-def _image_via_httpx(url, headers, timeout):
+def _image_via_httpx(url: str, headers: dict[str, str], timeout: float) -> tuple[bytes | None, str | None]:
     try:
         with httpx.Client(follow_redirects=False, timeout=timeout, headers=headers) as client:
             hop = follow_redirects(_httpx_hop(client, MAX_IMAGE_BYTES + 1), url)
-    except Exception:
+    except Exception as exc:
+        logger.info("image via httpx failed err=%s", type(exc).__name__)
         return None, None
     return hop.body, _header(hop.headers, "content-type")
 
