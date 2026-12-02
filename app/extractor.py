@@ -330,7 +330,7 @@ def _positive_price(value: object) -> float | None:
     return parsed
 
 
-def product_from_kabum_catalog(payload: dict, url: str) -> Extracted | None:
+def product_from_kabum_catalog(payload: dict[str, Any], url: str) -> Extracted | None:
     attrs = payload.get("attributes") if isinstance(payload, dict) else None
     if not isinstance(attrs, dict):
         return None
@@ -340,7 +340,7 @@ def product_from_kabum_catalog(payload: dict, url: str) -> Extracted | None:
     return _kabum_result(price, image, title, url)
 
 
-def product_from_kabum_description(payload: dict, url: str) -> Extracted | None:
+def product_from_kabum_description(payload: dict[str, Any], url: str) -> Extracted | None:
     if not isinstance(payload, dict):
         return None
     price = _positive_price(payload.get("preco_desconto")) or _positive_price(payload.get("preco"))
@@ -658,7 +658,7 @@ def _apply_jsonld_node(node: Any, draft: _Draft) -> None:
             break
 
 
-def _apply_opengraph_block(block: dict, draft: _Draft) -> None:
+def _apply_opengraph_block(block: dict[str, Any], draft: _Draft) -> None:
     props: dict[str, list] = {}
     for pair in block.get("properties") or []:
         if isinstance(pair, (list, tuple)) and len(pair) == 2:
@@ -694,7 +694,7 @@ def _apply_meta(soup: BeautifulSoup, draft: _Draft) -> None:
         draft.set_price(amount, "meta", currency)
 
 
-def _apply_microdata_item(item: dict, draft: _Draft) -> None:
+def _apply_microdata_item(item: dict[str, Any], draft: _Draft) -> None:
     if "Product" not in _types(item) and "product" not in str(item.get("type") or "").lower():
         return
     props = item.get("properties") or {}
@@ -879,7 +879,7 @@ def _best_embedded(payload: Any) -> tuple | None:
     return best
 
 
-def _score_embedded(node: dict) -> tuple:
+def _score_embedded(node: dict[str, Any]) -> tuple:
     price, currency = _price_from_mapping(node)
     image = _best_image(_collect_urls(_image_value(node)), "")
     types = _types(node)
@@ -897,7 +897,7 @@ def _score_embedded(node: dict) -> tuple:
     return score, price, currency, image
 
 
-def _price_from_mapping(node: dict) -> tuple:
+def _price_from_mapping(node: dict[str, Any]) -> tuple:
     nested = node.get("prices")
     if isinstance(nested, dict):
         nested_price, nested_currency = _price_from_mapping(nested)
@@ -929,14 +929,14 @@ def _price_from_mapping(node: dict) -> tuple:
     return None, None
 
 
-def _image_value(node: dict) -> Any:
+def _image_value(node: dict[str, Any]) -> Any:
     for key in ("image", "imageUrl", "image_url", "thumbnail", "picture", "photo", "images"):
         if node.get(key):
             return node[key]
     return None
 
 
-def _offers(product: dict) -> Iterator[dict]:
+def _offers(product: dict[str, Any]) -> Iterator[dict[str, Any]]:
     offers = product.get("offers")
     if isinstance(offers, list):
         nodes = offers
@@ -956,7 +956,7 @@ def _offers(product: dict) -> Iterator[dict]:
                     yield child
 
 
-def _price_from_offer(offer: dict) -> tuple:
+def _price_from_offer(offer: dict[str, Any]) -> tuple:
     specs = offer.get("priceSpecification")
     if isinstance(specs, dict):
         specs = [specs]
@@ -976,7 +976,7 @@ def _price_from_offer(offer: dict) -> tuple:
     return None, None
 
 
-def _product_score(product: dict, page_url: str) -> int:
+def _product_score(product: dict[str, Any], page_url: str) -> int:
     score = 0
     identity = str(product.get("url") or product.get("@id") or "")
     if page_url and identity and (page_url.rstrip("/") in identity or identity.rstrip("/") in page_url):
@@ -988,7 +988,7 @@ def _product_score(product: dict, page_url: str) -> int:
     return score
 
 
-def _walk_nodes(node: Any) -> Iterator[dict]:
+def _walk_nodes(node: Any) -> Iterator[dict[str, Any]]:
     if isinstance(node, list):
         for item in node:
             yield from _walk_nodes(item)
@@ -1002,7 +1002,7 @@ def _walk_nodes(node: Any) -> Iterator[dict]:
                 yield from _walk_nodes(value)
 
 
-def _types(node: dict) -> list[str]:
+def _types(node: dict[str, Any]) -> list[str]:
     raw = node.get("@type") or node.get("type")
     values = raw if isinstance(raw, list) else [raw]
     names = []

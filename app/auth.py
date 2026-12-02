@@ -11,6 +11,7 @@ from argon2.exceptions import VerifyMismatchError, VerificationError, InvalidHas
 from fastapi import Header, HTTPException
 
 from app import db
+from app.rows import User
 
 # OWASP minimum. The library default (64 MiB, parallelism 4) takes about a
 # second and a half on Render's small instance.
@@ -53,7 +54,7 @@ def issue_token(user_id: str, email: str, token_version: int = 0) -> str:
     return jwt.encode(payload, jwt_secret(), algorithm=_ALGORITHM)
 
 
-def current_user(authorization: str | None = Header(default=None)) -> dict:
+def current_user(authorization: str | None = Header(default=None)) -> User:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(401, "Faça login para continuar.")
     token = authorization.split(" ", 1)[1].strip()
@@ -72,6 +73,6 @@ def current_user(authorization: str | None = Header(default=None)) -> dict:
         claimed = int(claimed)
     except (TypeError, ValueError):
         claimed = 0
-    if claimed != int(user.get("token_version") or 0):
+    if claimed != user["token_version"]:
         raise HTTPException(401, "Sessão inválida. Entre de novo.")
     return user

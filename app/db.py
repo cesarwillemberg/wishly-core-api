@@ -12,11 +12,38 @@ import logging
 import os
 import sqlite3
 import threading
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
-from typing import Literal
+from types import TracebackType
+from typing import Any, Literal, Protocol, Self
 from uuid import uuid4
+
+from app.rows import (
+    Avatar,
+    Category,
+    DomainReport,
+    Editor,
+    EmailInviteRow,
+    InvitedList,
+    InviteRole,
+    Item,
+    ListBase,
+    ListSummary,
+    Member,
+    Money,
+    Notification,
+    PricePoint,
+    PriceRecord,
+    Profile,
+    Role,
+    ScrapeReport,
+    SharedList,
+    StoredUser,
+    User,
+)
 
 logger = logging.getLogger("wishly.db")
 
@@ -130,13 +157,35 @@ def db_path() -> Path:
     return Path(__file__).resolve().parents[1] / "data" / "wishlist.db"
 
 
+class Row(Protocol):
+    """A result row. sqlite3.Row and psycopg's dict rows both read by column name."""
+
+    def __getitem__(self, key: str, /) -> Any: ...
+
+    def keys(self) -> Iterable[str]: ...
+
+
+class Connection(Protocol):
+    """What the query helpers need from `connect()`: the connection itself, or the request's borrowed one."""
+
+    _postgres: bool
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> Any: ...
+
+    def __enter__(self) -> Connection: ...
+
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> Literal[False]: ...
+
+
 class _Conn:
-    def __init__(self, raw, postgres: bool, release):
+    def __init__(self, raw: Any, postgres: bool, release: Callable[[], None] | None) -> None:
         self._raw = raw
         self._postgres = postgres
         self._release = release
 
-    def execute(self, sql: str, params: tuple = ()):
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> Any:
         statement = sql.replace("?", "%s") if self._postgres else sql
         return self._raw.execute(statement, params)
 
@@ -152,10 +201,12 @@ class _Conn:
         if release is not None:
             release()
 
-    def __enter__(self):
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, exc_type, exc, tb):
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> Literal[False]:
         try:
             if exc_type:
                 self.rollback()
@@ -169,17 +220,19 @@ class _Conn:
 class _Borrow:
     """Uses the request connection and lets the request commit or roll back."""
 
-    def __init__(self, conn: _Conn):
+    def __init__(self, conn: _Conn) -> None:
         self._conn = conn
         self._postgres = conn._postgres
 
-    def execute(self, sql: str, params: tuple = ()):
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> Any:
         return self._conn.execute(sql, params)
 
-    def __enter__(self):
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, exc_type, exc, tb):
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> Literal[False]:
         return False
 
 
@@ -190,7 +243,7 @@ def _postgres_dsn() -> str:
     return url
 
 
-def pool():
+def pool() -> Any:
     """Lazy psycopg pool. A `-pooler` host in DATABASE_URL is used as-is."""
     global _pool
     if _pool is not None:
@@ -254,7 +307,7 @@ def checkout() -> _Conn:
     if database_url():
         raw = pool().getconn()
 
-        def _put(connection=raw) -> None:
+        def _put(connection: Any = raw) -> None:
             pool().putconn(connection)
 
         return _Conn(raw, True, _put)
@@ -267,7 +320,7 @@ def checkout() -> _Conn:
     return _Conn(raw, False, raw.close)
 
 
-def connect():
+def connect() -> Connection:
     current = _request_conn.get()
     if current is not None:
         return _Borrow(current)
@@ -315,13 +368,13 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _money(value):
+def _money(value: Any) -> float | None:
     if value is None:
         return None
     return round(float(value), 2)
 
 
-def _count(row) -> int:
+def _count(row: Any) -> int:
     if row is None:
         return 0
     if isinstance(row, dict):
@@ -332,7 +385,7 @@ def _count(row) -> int:
         return int(row[0])
 
 
-def row_to_user(row) -> dict:
+def row_to_user(row: Row) -> User:
     keys = row.keys()
     alerts = row["email_price_alerts"] if "email_price_alerts" in keys else 1
     display = row["display_name"] if "display_name" in keys else None
@@ -361,7 +414,7 @@ LEFT JOIN user_avatars AS avatars ON avatars.user_id = users.id
 """
 
 
-def money_totals(items: list[dict]) -> list[dict]:
+def money_totals(items: Sequence[Mapping[str, Any]]) -> list[Money]:
     buckets: dict[str, float] = {}
     for item in items:
         if item["price"] is None:
@@ -374,7 +427,7 @@ def money_totals(items: list[dict]) -> list[dict]:
     ]
 
 
-def row_to_list(row, items: list[dict] | None = None) -> dict:
+def row_to_list(row: Row, items: list[Item] | None = None) -> ListBase:
     rows = items or []
     remaining = [item for item in rows if not item.get("purchased")]
     bought = [item for item in rows if item.get("purchased")]
@@ -393,7 +446,7 @@ def row_to_list(row, items: list[dict] | None = None) -> dict:
     }
 
 
-def row_to_item(row) -> dict:
+def row_to_item(row: Row) -> Item:
     return {
         "id": row["id"],
         "list_id": row["list_id"],
@@ -456,7 +509,7 @@ def person_initials(email: str | None, display_name: str | None = None) -> str:
     return (cleaned[:2] or "?").upper()
 
 
-def _member_from_row(row) -> dict:
+def _member_from_row(row: Row) -> Member:
     email = row["email"]
     keys = row.keys()
     display = row["display_name"] if "display_name" in keys else None
@@ -472,7 +525,7 @@ def _member_from_row(row) -> dict:
     }
 
 
-def _member_rows(conn: _Conn, list_id: str) -> list[dict]:
+def _member_rows(conn: Connection, list_id: str) -> list[Member]:
     rows = conn.execute(
         """
         SELECT list_members.user_id, list_members.role, users.email, users.display_name,
@@ -488,20 +541,22 @@ def _member_rows(conn: _Conn, list_id: str) -> list[dict]:
     return [_member_from_row(row) for row in rows]
 
 
-def _insert_owner(conn: _Conn, list_id: str, user_id: str, now: str) -> None:
+def _insert_owner(conn: Connection, list_id: str, user_id: str, now: str) -> None:
     conn.execute(
         "INSERT INTO list_members (id, list_id, user_id, role, created_at) VALUES (?, ?, ?, 'owner', ?)",
         (str(uuid4()), list_id, user_id, now),
     )
 
 
-def public_item(item: dict, *, mine: bool) -> dict:
-    data = {key: value for key, value in item.items() if key not in {"reserved_token_hash", "reserved_label"}}
+def public_item(item: Item, *, mine: bool) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        key: value for key, value in item.items() if key not in {"reserved_token_hash", "reserved_label"}
+    }
     data["reserved_by_me"] = mine
     return data
 
 
-def get_user(user_id: str) -> dict | None:
+def get_user(user_id: str) -> User | None:
     with connect() as conn:
         row = conn.execute(_USER_SQL + " WHERE users.id = ?", (user_id,)).fetchone()
     return row_to_user(row) if row else None
@@ -512,7 +567,7 @@ def set_password_hash(user_id: str, password_hash: str) -> None:
         conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (password_hash, user_id))
 
 
-def replace_password(user_id: str, password_hash: str) -> dict | None:
+def replace_password(user_id: str, password_hash: str) -> User | None:
     with connect() as conn:
         conn.execute(
             "UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 0) + 1 WHERE id = ?",
@@ -521,13 +576,13 @@ def replace_password(user_id: str, password_hash: str) -> dict | None:
     return get_user(user_id)
 
 
-def set_display_name(user_id: str, display_name: str | None) -> dict | None:
+def set_display_name(user_id: str, display_name: str | None) -> User | None:
     with connect() as conn:
         conn.execute("UPDATE users SET display_name = ? WHERE id = ?", (display_name, user_id))
     return get_user(user_id)
 
 
-def set_user_email(user_id: str, email: str) -> dict | None:
+def set_user_email(user_id: str, email: str) -> User | None:
     with connect() as conn:
         taken = conn.execute("SELECT id FROM users WHERE email = ? AND id != ?", (email, user_id)).fetchone()
         if taken is not None:
@@ -536,7 +591,7 @@ def set_user_email(user_id: str, email: str) -> dict | None:
     return get_user(user_id)
 
 
-def save_avatar(user_id: str, content: bytes, media_type: str) -> dict | None:
+def save_avatar(user_id: str, content: bytes, media_type: str) -> User | None:
     now = utc_now()
     with connect() as conn:
         conn.execute(
@@ -558,7 +613,7 @@ def delete_avatar(user_id: str) -> None:
         conn.execute("DELETE FROM user_avatars WHERE user_id = ?", (user_id,))
 
 
-def get_avatar(user_id: str) -> dict | None:
+def get_avatar(user_id: str) -> Avatar | None:
     with connect() as conn:
         row = conn.execute(
             "SELECT content, media_type, updated_at FROM user_avatars WHERE user_id = ?",
@@ -572,17 +627,15 @@ def get_avatar(user_id: str) -> dict | None:
     return {"content": content, "media_type": row["media_type"], "updated_at": row["updated_at"]}
 
 
-def get_user_by_email(email: str) -> dict | None:
+def get_user_by_email(email: str) -> StoredUser | None:
     with connect() as conn:
         row = conn.execute(_USER_SQL + " WHERE users.email = ?", (email,)).fetchone()
     if row is None:
         return None
-    user = row_to_user(row)
-    user["password_hash"] = row["password_hash"]
-    return user
+    return StoredUser(**row_to_user(row), password_hash=row["password_hash"])
 
 
-def register_user(email: str, password_hash: str) -> dict:
+def register_user(email: str, password_hash: str) -> User:
     now = utc_now()
     user_id = str(uuid4())
     list_id = str(uuid4())
@@ -607,7 +660,7 @@ def register_user(email: str, password_hash: str) -> dict:
     return user
 
 
-def _table_exists(conn: _Conn, name: str) -> bool:
+def _table_exists(conn: Connection, name: str) -> bool:
     if conn._postgres:
         row = conn.execute(
             "SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ?",
@@ -618,7 +671,7 @@ def _table_exists(conn: _Conn, name: str) -> bool:
     return row is not None
 
 
-def _adopt_legacy(conn: _Conn, list_id: str, now: str) -> None:
+def _adopt_legacy(conn: Connection, list_id: str, now: str) -> None:
     if not _table_exists(conn, "legacy_items"):
         return
     rows = conn.execute("SELECT * FROM legacy_items").fetchall()
@@ -658,11 +711,11 @@ def _adopt_legacy(conn: _Conn, list_id: str, now: str) -> None:
         conn.execute("DROP TABLE legacy_items")
 
 
-def _marks(ids: list[str]) -> tuple[str, tuple]:
+def _marks(ids: list[str]) -> tuple[str, tuple[str, ...]]:
     return ", ".join("?" for _ in ids), tuple(ids)
 
 
-def _money_rows(rows, amount_key: str) -> list[dict]:
+def _money_rows(rows: Iterable[Row], amount_key: str) -> list[Money]:
     pairs = []
     for row in rows:
         amount = row[amount_key]
@@ -678,7 +731,7 @@ def _money_rows(rows, amount_key: str) -> list[dict]:
     ]
 
 
-def _counts_for(conn, list_ids: list[str]) -> dict[str, tuple[int, int]]:
+def _counts_for(conn: Connection, list_ids: list[str]) -> dict[str, tuple[int, int]]:
     if not list_ids:
         return {}
     marks, params = _marks(list_ids)
@@ -696,7 +749,7 @@ def _counts_for(conn, list_ids: list[str]) -> dict[str, tuple[int, int]]:
     return {row["list_id"]: (int(row["item_count"]), int(row["unpriced_count"] or 0)) for row in rows}
 
 
-def _totals_for(conn, list_ids: list[str]) -> dict[str, tuple[list[dict], list[dict]]]:
+def _totals_for(conn: Connection, list_ids: list[str]) -> dict[str, tuple[list[Money], list[Money]]]:
     if not list_ids:
         return {}
     marks, params = _marks(list_ids)
@@ -712,7 +765,7 @@ def _totals_for(conn, list_ids: list[str]) -> dict[str, tuple[list[dict], list[d
         """,
         params,
     ).fetchall()
-    grouped: dict[str, list] = {}
+    grouped: dict[str, list[Row]] = {}
     for row in rows:
         grouped.setdefault(row["list_id"], []).append(row)
     return {
@@ -721,7 +774,7 @@ def _totals_for(conn, list_ids: list[str]) -> dict[str, tuple[list[dict], list[d
     }
 
 
-def _members_for(conn, list_ids: list[str]) -> dict[str, list[dict]]:
+def _members_for(conn: Connection, list_ids: list[str]) -> dict[str, list[Member]]:
     if not list_ids:
         return {}
     marks, params = _marks(list_ids)
@@ -737,13 +790,19 @@ def _members_for(conn, list_ids: list[str]) -> dict[str, list[dict]]:
         """,
         params,
     ).fetchall()
-    grouped: dict[str, list[dict]] = {}
+    grouped: dict[str, list[Member]] = {}
     for row in rows:
         grouped.setdefault(row["list_id"], []).append(_member_from_row(row))
     return grouped
 
 
-def _summary(row, role: str, counts: dict, totals: dict, members: dict) -> dict:
+def _summary(
+    row: Row,
+    role: Role,
+    counts: dict[str, tuple[int, int]],
+    totals: dict[str, tuple[list[Money], list[Money]]],
+    members: dict[str, list[Member]],
+) -> ListSummary:
     list_id = row["id"]
     item_count, unpriced = counts.get(list_id, (0, 0))
     remaining, bought = totals.get(list_id, ([], []))
@@ -771,7 +830,7 @@ def _summary(row, role: str, counts: dict, totals: dict, members: dict) -> dict:
     }
 
 
-def lists_for_user(user_id: str) -> list[dict]:
+def lists_for_user(user_id: str) -> list[ListSummary]:
     with connect() as conn:
         rows = conn.execute(
             """
@@ -790,7 +849,7 @@ def lists_for_user(user_id: str) -> list[dict]:
         return [_summary(row, row["member_role"], counts, totals, members) for row in rows]
 
 
-def get_list_for_member(list_id: str, user_id: str) -> dict | None:
+def get_list_for_member(list_id: str, user_id: str) -> ListSummary | None:
     with connect() as conn:
         row = conn.execute(
             """
@@ -807,14 +866,14 @@ def get_list_for_member(list_id: str, user_id: str) -> dict | None:
         return _summary(row, row["member_role"], _counts_for(conn, ids), _totals_for(conn, ids), _members_for(conn, ids))
 
 
-def get_owned_list(list_id: str, user_id: str) -> dict | None:
+def get_owned_list(list_id: str, user_id: str) -> ListSummary | None:
     found = get_list_for_member(list_id, user_id)
     if found is None or found.get("role") != "owner":
         return None
     return found
 
 
-def create_list(user_id: str, name: str) -> dict:
+def create_list(user_id: str, name: str) -> ListSummary:
     now = utc_now()
     list_id = str(uuid4())
     with connect() as conn:
@@ -828,7 +887,7 @@ def create_list(user_id: str, name: str) -> dict:
     return found
 
 
-def rename_list(list_id: str, user_id: str, name: str) -> dict | None:
+def rename_list(list_id: str, user_id: str, name: str) -> ListSummary | None:
     now = utc_now()
     with connect() as conn:
         cursor = conn.execute(
@@ -858,7 +917,7 @@ def short_code_taken(code: str, *, except_list_id: str | None = None) -> bool:
     return row is not None
 
 
-def set_share(list_id: str, user_id: str, token: str | None, code: str | None) -> dict | None:
+def set_share(list_id: str, user_id: str, token: str | None, code: str | None) -> ListSummary | None:
     now = utc_now()
     with connect() as conn:
         if code:
@@ -877,7 +936,7 @@ def set_share(list_id: str, user_id: str, token: str | None, code: str | None) -
     return get_owned_list(list_id, user_id)
 
 
-def get_list_by_share_token(token: str) -> dict | None:
+def get_list_by_share_token(token: str) -> SharedList | None:
     with connect() as conn:
         row = conn.execute(
             "SELECT * FROM lists WHERE short_code = ? OR share_token = ?",
@@ -892,14 +951,15 @@ def get_list_by_share_token(token: str) -> dict | None:
                 (row["id"],),
             ).fetchall()
         ]
-        payload = row_to_list(row, items)
         keys = row.keys()
-        payload["reservations_enabled"] = bool(row["reservations_enabled"]) if "reservations_enabled" in keys else True
-        payload["items"] = items
-        return payload
+        return SharedList(
+            **row_to_list(row, items),
+            reservations_enabled=bool(row["reservations_enabled"]) if "reservations_enabled" in keys else True,
+            items=items,
+        )
 
 
-def list_items(list_id: str) -> list[dict]:
+def list_items(list_id: str) -> list[Item]:
     with connect() as conn:
         rows = conn.execute(
             "SELECT * FROM items WHERE list_id = ? ORDER BY created_at DESC",
@@ -908,13 +968,13 @@ def list_items(list_id: str) -> list[dict]:
     return [row_to_item(row) for row in rows]
 
 
-def get_item(item_id: str) -> dict | None:
+def get_item(item_id: str) -> Item | None:
     with connect() as conn:
         row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
     return row_to_item(row) if row else None
 
 
-def user_owns_item(user_id: str, item_id: str) -> dict | None:
+def user_owns_item(user_id: str, item_id: str) -> Item | None:
     with connect() as conn:
         row = conn.execute(
             """
@@ -927,7 +987,7 @@ def user_owns_item(user_id: str, item_id: str) -> dict | None:
     return row_to_item(row) if row else None
 
 
-def insert_item(list_id: str, fields: dict) -> dict:
+def insert_item(list_id: str, fields: Mapping[str, Any]) -> Item:
     now = utc_now()
     item_id = str(uuid4())
     with connect() as conn:
@@ -983,7 +1043,7 @@ def insert_item(list_id: str, fields: dict) -> dict:
     return item
 
 
-def update_item(item_id: str, fields: dict) -> dict | None:
+def update_item(item_id: str, fields: Mapping[str, Any]) -> Item | None:
     current = get_item(item_id)
     if current is None:
         return None
@@ -1031,7 +1091,7 @@ def update_item(item_id: str, fields: dict) -> dict | None:
 MAX_CATEGORY_DEPTH = 5
 
 
-def row_to_category(row) -> dict:
+def row_to_category(row: Row) -> Category:
     return {
         "id": row["id"],
         "list_id": row["list_id"],
@@ -1043,7 +1103,7 @@ def row_to_category(row) -> dict:
     }
 
 
-def list_categories(list_id: str) -> list[dict]:
+def list_categories(list_id: str) -> list[Category]:
     with connect() as conn:
         rows = conn.execute(
             "SELECT * FROM categories WHERE list_id = ? ORDER BY position ASC, created_at ASC",
@@ -1052,13 +1112,13 @@ def list_categories(list_id: str) -> list[dict]:
     return [row_to_category(row) for row in rows]
 
 
-def get_category(category_id: str) -> dict | None:
+def get_category(category_id: str) -> Category | None:
     with connect() as conn:
         row = conn.execute("SELECT * FROM categories WHERE id = ?", (category_id,)).fetchone()
     return row_to_category(row) if row else None
 
 
-def _category_parents(conn, list_id: str) -> dict[str, str | None]:
+def _category_parents(conn: Connection, list_id: str) -> dict[str, str | None]:
     """Map every category of a list to its parent, for tree checks done in Python."""
     rows = conn.execute("SELECT id, parent_id FROM categories WHERE list_id = ?", (list_id,)).fetchall()
     return {row["id"]: row["parent_id"] for row in rows}
@@ -1100,7 +1160,7 @@ def _category_height(parents: dict[str, str | None], category_id: str) -> int:
     return deepest - base + 1
 
 
-def _next_category_position(conn, list_id: str) -> int:
+def _next_category_position(conn: Connection, list_id: str) -> int:
     row = conn.execute(
         "SELECT COALESCE(MAX(position), -1) + 1 AS n FROM categories WHERE list_id = ?",
         (list_id,),
@@ -1112,7 +1172,7 @@ def _too_deep() -> ValueError:
     return ValueError(f"As categorias podem ter no máximo {MAX_CATEGORY_DEPTH} níveis.")
 
 
-def create_category(list_id: str, name: str, parent_id: str | None = None) -> dict:
+def create_category(list_id: str, name: str, parent_id: str | None = None) -> Category:
     """Add a category at the end of its siblings. The caller checks that the parent is on the list."""
     now = utc_now()
     category_id = str(uuid4())
@@ -1134,10 +1194,18 @@ def create_category(list_id: str, name: str, parent_id: str | None = None) -> di
     return found
 
 
-_KEEP = object()
+class _Unset(Enum):
+    """Marks "the caller did not send this", which is different from sending None (the root)."""
+
+    KEEP = 0
 
 
-def update_category(category_id: str, *, name: str | None = None, parent_id=_KEEP) -> dict | None:
+_KEEP = _Unset.KEEP
+
+
+def update_category(
+    category_id: str, *, name: str | None = None, parent_id: str | None | Literal[_Unset.KEEP] = _KEEP
+) -> Category | None:
     """Rename and/or move a category. `parent_id=None` moves it to the root.
 
     A moved category goes to the end of its new siblings and keeps its own
@@ -1150,21 +1218,19 @@ def update_category(category_id: str, *, name: str | None = None, parent_id=_KEE
         if row is None:
             return None
         current = row_to_category(row)
-        # `_KEEP` means "do not move"; past this check the parent is an id or None (the root).
-        new_parent = None if parent_id is _KEEP or parent_id is None else str(parent_id)
-        if parent_id is not _KEEP and new_parent != current["parent_id"]:
+        if parent_id is not _KEEP and parent_id != current["parent_id"]:
             parents = _category_parents(conn, current["list_id"])
-            if new_parent is not None:
-                if new_parent not in parents:
+            if parent_id is not None:
+                if parent_id not in parents:
                     raise ValueError("Escolha uma categoria desta lista.")
-                if new_parent == category_id or new_parent in _category_descendants(parents, category_id):
+                if parent_id == category_id or parent_id in _category_descendants(parents, category_id):
                     raise ValueError("Uma categoria não pode ficar dentro dela mesma ou de uma subcategoria sua.")
-            new_depth = _category_depth(parents, new_parent) + 1
+            new_depth = _category_depth(parents, parent_id) + 1
             if new_depth + _category_height(parents, category_id) - 1 > MAX_CATEGORY_DEPTH:
                 raise _too_deep()
             conn.execute(
                 "UPDATE categories SET parent_id = ?, position = ?, updated_at = ? WHERE id = ?",
-                (new_parent, _next_category_position(conn, current["list_id"]), now, category_id),
+                (parent_id, _next_category_position(conn, current["list_id"]), now, category_id),
             )
         if name is not None:
             conn.execute(
@@ -1196,7 +1262,9 @@ def delete_category(category_id: str) -> bool:
         return cursor.rowcount > 0
 
 
-def reorder_categories(list_id: str, ids: list[str], parent_id=_KEEP) -> list[dict]:
+def reorder_categories(
+    list_id: str, ids: list[str], parent_id: str | None | Literal[_Unset.KEEP] = _KEEP
+) -> list[Category]:
     """Reorder categories.
 
     Without `parent_id` (older clients), `ids` must hold every category of the
@@ -1235,7 +1303,7 @@ def reorder_categories(list_id: str, ids: list[str], parent_id=_KEEP) -> list[di
     return list_categories(list_id)
 
 
-def profiles_for_users(user_ids: list[str]) -> dict[str, dict]:
+def profiles_for_users(user_ids: Iterable[str]) -> dict[str, Profile]:
     unique = [user_id for user_id in dict.fromkeys(user_ids) if user_id]
     if not unique:
         return {}
@@ -1264,7 +1332,7 @@ def labels_for_users(user_ids: list[str]) -> dict[str, str]:
     return {user_id: profile["label"] for user_id, profile in profiles_for_users(user_ids).items()}
 
 
-def list_members(list_id: str) -> list[dict]:
+def list_members(list_id: str) -> list[Member]:
     with connect() as conn:
         return _member_rows(conn, list_id)
 
@@ -1320,7 +1388,7 @@ def _normalize_invite_expiry(expires_at: str) -> str:
     return parsed.astimezone(timezone.utc).isoformat()
 
 
-def _email_invite_from_row(row) -> dict:
+def _email_invite_from_row(row: Row) -> EmailInviteRow:
     return {
         "id": row["id"],
         "list_id": row["list_id"],
@@ -1336,7 +1404,7 @@ def _email_invite_from_row(row) -> dict:
 
 
 def _expire_email_invites(
-    conn: _Conn,
+    conn: Connection,
     *,
     list_id: str | None = None,
     email: str | None = None,
@@ -1369,7 +1437,7 @@ def upsert_email_invite(
     role: str,
     token_digest: str,
     expires_at: str,
-) -> dict:
+) -> EmailInviteRow:
     if role not in {"editor", "viewer"}:
         raise ValueError("Escolha Pode editar ou Só pode ver.")
     if not email:
@@ -1411,7 +1479,7 @@ def upsert_email_invite(
     return _email_invite_from_row(row)
 
 
-def list_email_invites(list_id: str) -> list[dict]:
+def list_email_invites(list_id: str) -> list[EmailInviteRow]:
     with connect() as conn:
         _expire_email_invites(conn, list_id=list_id)
         rows = conn.execute(
@@ -1421,7 +1489,7 @@ def list_email_invites(list_id: str) -> list[dict]:
     return [_email_invite_from_row(row) for row in rows]
 
 
-def get_email_invite_by_digest(token_digest: str, *, include_accepted: bool = False) -> dict | None:
+def get_email_invite_by_digest(token_digest: str, *, include_accepted: bool = False) -> EmailInviteRow | None:
     statuses = "('pending', 'failed', 'accepted')" if include_accepted else "('pending', 'failed')"
     with connect() as conn:
         _expire_email_invites(conn, token_digest=token_digest)
@@ -1446,7 +1514,7 @@ def rotate_email_invite(
     invite_id: str,
     token_digest: str,
     expires_at: str,
-) -> dict | None:
+) -> EmailInviteRow | None:
     expiry = _normalize_invite_expiry(expires_at)
     now = utc_now()
     status = "pending" if expiry > now else "expired"
@@ -1597,7 +1665,7 @@ def set_invite_code(list_id: str, role: str, code: str | None) -> bool:
         return cursor.rowcount > 0
 
 
-def get_invite(code: str) -> dict | None:
+def get_invite(code: str) -> InvitedList | None:
     with connect() as conn:
         row = conn.execute(
             "SELECT * FROM lists WHERE invite_editor_code = ? OR invite_viewer_code = ?",
@@ -1605,7 +1673,7 @@ def get_invite(code: str) -> dict | None:
         ).fetchone()
         if row is None:
             return None
-        role = "editor" if row["invite_editor_code"] == code else "viewer"
+        role: InviteRole = "editor" if row["invite_editor_code"] == code else "viewer"
         items = [
             row_to_item(item)
             for item in conn.execute(
@@ -1613,10 +1681,7 @@ def get_invite(code: str) -> dict | None:
                 (row["id"],),
             ).fetchall()
         ]
-        payload = row_to_list(row, items)
-        payload["items"] = items
-        payload["invite_role"] = role
-        return payload
+        return InvitedList(**row_to_list(row, items), items=items, invite_role=role)
 
 
 def delete_item(item_id: str) -> bool:
@@ -1629,13 +1694,13 @@ def delete_item(item_id: str) -> bool:
         return cursor.rowcount > 0
 
 
-def set_email_price_alerts(user_id: str, enabled: bool) -> dict | None:
+def set_email_price_alerts(user_id: str, enabled: bool) -> User | None:
     with connect() as conn:
         conn.execute("UPDATE users SET email_price_alerts = ? WHERE id = ?", (1 if enabled else 0, user_id))
     return get_user(user_id)
 
 
-def update_list_settings(list_id: str, user_id: str, fields: dict) -> dict | None:
+def update_list_settings(list_id: str, user_id: str, fields: Mapping[str, Any]) -> ListSummary | None:
     allowed = {"reservations_enabled", "show_reservations", "budget", "budget_currency"}
     changes = {key: value for key, value in fields.items() if key in allowed}
     if not changes:
@@ -1652,7 +1717,7 @@ def update_list_settings(list_id: str, user_id: str, fields: dict) -> dict | Non
     return get_owned_list(list_id, user_id)
 
 
-def record_price(item_id: str, price: float, currency: str | None) -> dict:
+def record_price(item_id: str, price: float, currency: str | None) -> PriceRecord:
     """Append a price check. Returns the previous point, when there was one."""
     now = utc_now()
     with connect() as conn:
@@ -1675,7 +1740,7 @@ def record_price(item_id: str, price: float, currency: str | None) -> dict:
     }
 
 
-def price_history(item_id: str) -> list[dict]:
+def price_history(item_id: str) -> list[PricePoint]:
     with connect() as conn:
         rows = conn.execute(
             "SELECT price, currency, checked_at FROM price_history WHERE item_id = ? ORDER BY checked_at ASC",
@@ -1684,7 +1749,7 @@ def price_history(item_id: str) -> list[dict]:
     return [{"price": round(float(row["price"]), 2), "currency": row["currency"], "checked_at": row["checked_at"]} for row in rows]
 
 
-def history_for_items(item_ids: list[str]) -> dict[str, list[dict]]:
+def history_for_items(item_ids: list[str]) -> dict[str, list[PricePoint]]:
     if not item_ids:
         return {}
     marks, params = _marks(item_ids)
@@ -1693,7 +1758,7 @@ def history_for_items(item_ids: list[str]) -> dict[str, list[dict]]:
             f"SELECT item_id, price, currency, checked_at FROM price_history WHERE item_id IN ({marks}) ORDER BY checked_at ASC",
             params,
         ).fetchall()
-    grouped: dict[str, list[dict]] = {}
+    grouped: dict[str, list[PricePoint]] = {}
     for row in rows:
         grouped.setdefault(row["item_id"], []).append(
             {"price": round(float(row["price"]), 2), "currency": row["currency"], "checked_at": row["checked_at"]}
@@ -1701,7 +1766,7 @@ def history_for_items(item_ids: list[str]) -> dict[str, list[dict]]:
     return grouped
 
 
-def items_due_for_price_check(limit: int = 15) -> list[dict]:
+def items_due_for_price_check(limit: int = 15) -> list[Item]:
     with connect() as conn:
         rows = conn.execute(
             """
@@ -1734,7 +1799,7 @@ def scrape_attempt_days() -> int:
         return SCRAPE_ATTEMPT_DAYS
 
 
-def _clip(value, limit: int = _ATTEMPT_TEXT_LIMIT) -> str | None:
+def _clip(value: object, limit: int = _ATTEMPT_TEXT_LIMIT) -> str | None:
     if value is None:
         return None
     text = str(value).strip()
@@ -1802,7 +1867,7 @@ def record_scrape_attempt(
             conn.execute("RELEASE SAVEPOINT scrape_attempt")
 
 
-def scrape_report(days: int = 30, *, now: datetime | None = None) -> dict:
+def scrape_report(days: int = 30, *, now: datetime | None = None) -> ScrapeReport:
     """Per-domain counts of page reads in the last `days` days, busiest domain first."""
     moment = now or datetime.now(timezone.utc)
     since = (moment - timedelta(days=days)).isoformat()
@@ -1814,13 +1879,12 @@ def scrape_report(days: int = 30, *, now: datetime | None = None) -> dict:
             """,
             (since,),
         ).fetchall()
-    domains: dict[str, dict] = {}
+    domains: dict[str, DomainReport] = {}
     durations: dict[str, list[int]] = {}
     for row in rows:
         domain = row["domain"]
-        entry = domains.setdefault(
-            domain,
-            {
+        if domain not in domains:
+            fresh: DomainReport = {
                 "domain": domain,
                 "total": 0,
                 "ok": 0,
@@ -1832,12 +1896,17 @@ def scrape_report(days: int = 30, *, now: datetime | None = None) -> dict:
                 "proxy_used": 0,
                 "proxy_success": 0,
                 "avg_duration_ms": None,
-            },
-        )
+            }
+            domains[domain] = fresh
+        entry = domains[domain]
         entry["total"] += 1
         status = row["status"]
-        if status in {"ok", "partial", "failed"}:
-            entry[status] += 1
+        if status == "ok":
+            entry["ok"] += 1
+        elif status == "partial":
+            entry["partial"] += 1
+        elif status == "failed":
+            entry["failed"] += 1
         kind = row["kind"] or "unknown"
         entry["kinds"][kind] = entry["kinds"].get(kind, 0) + 1
         price_found = bool(row["price_found"])
@@ -1854,7 +1923,7 @@ def scrape_report(days: int = 30, *, now: datetime | None = None) -> dict:
     return {"days": days, "since": since, "total": len(rows), "domains": ordered}
 
 
-def editors_of_list(list_id: str) -> list[dict]:
+def editors_of_list(list_id: str) -> list[Editor]:
     with connect() as conn:
         rows = conn.execute(
             """
@@ -1887,7 +1956,7 @@ def add_notification(user_id: str, kind: str, title: str, body: str, *, item_id:
         )
 
 
-def notifications_for(user_id: str) -> list[dict]:
+def notifications_for(user_id: str) -> list[Notification]:
     with connect() as conn:
         rows = conn.execute(
             "SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 40",

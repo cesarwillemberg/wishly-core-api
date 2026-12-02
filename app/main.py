@@ -13,16 +13,19 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.datastructures import Default, DefaultPlaceholder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import Request
@@ -42,9 +45,26 @@ from app.extractor import (
 )
 from app.fetch import ensure_public_url, fetch_image
 from app.limit import limit_account, limit_auth, limit_invite, limit_scrape
+from app.rows import (
+    Category,
+    EmailInviteRow,
+    InviteRole,
+    Item,
+    ListSummary,
+    Money,
+    Profile,
+    Role,
+    ScrapeReport,
+    StoredUser,
+    User,
+)
 from app.share_codes import new_short_code
 
 logger = logging.getLogger("wishly.api")
+
+# A JSON payload built for a client: a row plus labels, links and the like. Rows from `app.db`
+# have their own TypedDicts in `app.rows`.
+JsonObject = dict[str, Any]
 
 _image_cache: OrderedDict[tuple[str, str], tuple[bytes, str]] = OrderedDict()
 _image_lock = Lock()
@@ -163,12 +183,6 @@ class PasswordChange(BaseModel):
     new_password: str
 
 
-# Roles on a list. Request bodies keep `role: str` and go through _clean_invite_role, so a bad
-# value answers 400 with the pt-BR message the clients show instead of Pydantic's 422.
-Role = Literal["owner", "editor", "viewer"]
-InviteRole = Literal["editor", "viewer"]
-
-
 class MemberBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
     email: str
@@ -242,7 +256,7 @@ def _web_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "frontend" / "build" / "web"
 
 
-def _split_totals(items: list[dict]) -> tuple[list[dict], list[dict], int]:
+def _split_totals(items: list[JsonObject]) -> tuple[list[Money], list[Money], int]:
     remaining = [item for item in items if not item.get("purchased")]
     bought = [item for item in items if item.get("purchased")]
     unpriced = sum(1 for item in remaining if item["price"] is None)
@@ -278,14 +292,14 @@ def _web_base() -> str:
     return (os.environ.get("PUBLIC_WEB_BASE") or "https://cesarwillemberg.github.io/wishly-mobile").rstrip("/")
 
 
-def _owner_label(user: dict | None) -> str:
+def _owner_label(user: User | None) -> str:
     if not user:
         return "alguém"
-    return db.person_label(user.get("email"), user.get("display_name"))
+    return db.person_label(user["email"], user["display_name"])
 
 
-def _present_list(payload: dict, request: Request | None = None) -> dict:
-    data = dict(payload)
+def _present_list(payload: Mapping[str, Any], request: Request | None = None) -> JsonObject:
+    data: JsonObject = dict(payload)
     data.pop("items", None)
     data.pop("user_id", None)
     role = data.get("role") or "owner"
@@ -332,7 +346,7 @@ def _fresh_short_code(list_id: str) -> str:
 
 
 def _present_item(
-    item: dict,
+    item: Item,
     *,
     owner: bool,
     mine: bool,
@@ -346,11 +360,11 @@ def _present_item(
     reserved_by_has_avatar: bool = False,
     reserved_by_avatar_at: str | None = None,
     resolved_reserved_label: str | None = None,
-) -> dict:
+) -> JsonObject:
     hidden = {"reserved_token_hash", "added_by", "reserved_by", "purchased_by"}
     if not owner:
         hidden = hidden | {"scrape_error"}
-    data = {key: value for key, value in item.items() if key not in hidden}
+    data: JsonObject = {key: value for key, value in item.items() if key not in hidden}
     if not reveal_reservations:
         data["reserved"] = False
         data["reserved_label"] = None
@@ -376,50 +390,62 @@ def _present_item(
             data["reserved_by_avatar_at"] = reserved_by_avatar_at
         if resolved_reserved_label:
             data["reserved_label"] = resolved_reserved_label
-    data.setdefault("priority", item.get("priority") or "quero")
+    data.setdefault("priority", item["priority"] or "quero")
     return data
 
 
-def _present_items(items: list[dict], *, member: bool, user_id: str | None, claims: dict[str, str] | None = None, reveal_reservations: bool = True) -> list[dict]:
-    ids = [str(item["added_by"]) for item in items if item.get("added_by")]
-    ids.extend(str(item["purchased_by"]) for item in items if item.get("purchased_by"))
+def _profile_of(profiles: Mapping[str, Profile], user_id: str | None) -> Mapping[str, Any]:
+    """The profile of `user_id`, or an empty one when the item has nobody in that role."""
+    found = profiles.get(user_id) if user_id else None
+    return found if found is not None else {}
+
+
+def _present_items(
+    items: list[Item],
+    *,
+    member: bool,
+    user_id: str | None,
+    claims: dict[str, str] | None = None,
+    reveal_reservations: bool = True,
+) -> list[JsonObject]:
+    ids = [item["added_by"] for item in items if item["added_by"]]
+    ids.extend(item["purchased_by"] for item in items if item["purchased_by"])
     profiles = db.profiles_for_users(ids)
     presented = []
     for item in items:
-        mine = bool(user_id and item.get("reserved_by") == user_id)
+        mine = bool(user_id and item["reserved_by"] == user_id)
         if not mine and claims is not None:
             mine = _claim_matches(item, claims.get(item["id"]))
-        added = profiles.get(item.get("added_by")) or {}
-        bought = profiles.get(item.get("purchased_by")) or {}
-        reserved = profiles.get(item.get("reserved_by")) or {}
+        added = _profile_of(profiles, item["added_by"])
+        bought = _profile_of(profiles, item["purchased_by"])
+        reserved = _profile_of(profiles, item["reserved_by"])
         presented.append(
             _present_item(
                 item,
                 owner=member,
                 mine=mine,
                 added_by_label=added.get("label"),
-                purchased_by_label=bought.get("label") if item.get("purchased") else None,
+                purchased_by_label=bought.get("label") if item["purchased"] else None,
                 reveal_reservations=reveal_reservations,
-                added_by_id=item.get("added_by") if member else None,
+                added_by_id=item["added_by"] if member else None,
                 added_by_has_avatar=bool(added.get("has_avatar")) if member else False,
                 added_by_avatar_at=added.get("avatar_at") if member else None,
-                reserved_by_id=item.get("reserved_by") if member and reveal_reservations else None,
+                reserved_by_id=item["reserved_by"] if member and reveal_reservations else None,
                 reserved_by_has_avatar=bool(reserved.get("has_avatar")),
                 reserved_by_avatar_at=reserved.get("avatar_at"),
-                resolved_reserved_label=reserved.get("label") if item.get("reserved_by") else None,
+                resolved_reserved_label=reserved.get("label") if item["reserved_by"] else None,
             )
         )
     return presented
 
 
-def _reveal_reservations(found: dict) -> bool:
-    role = found.get("role") or "owner"
-    if role in {"owner", "editor"} and not found.get("show_reservations"):
+def _reveal_reservations(found: ListSummary) -> bool:
+    if found["role"] in {"owner", "editor"} and not found["show_reservations"]:
         return False
     return True
 
 
-def _attach_history(items: list[dict]) -> list[dict]:
+def _attach_history(items: list[JsonObject]) -> list[JsonObject]:
     grouped = db.history_for_items([item["id"] for item in items if item.get("id")])
     for item in items:
         points = grouped.get(item["id"], [])
@@ -432,8 +458,8 @@ def _attach_history(items: list[dict]) -> list[dict]:
     return items
 
 
-def _claim_matches(item: dict, token: str | None) -> bool:
-    stored = item.get("reserved_token_hash")
+def _claim_matches(item: Item, token: str | None) -> bool:
+    stored = item["reserved_token_hash"]
     if not token or not stored:
         return False
     digest = hashlib.sha256(token.encode()).hexdigest()
@@ -455,21 +481,21 @@ def _claims(header: str | None) -> dict[str, str]:
     return found
 
 
-def _public_user(user: dict) -> dict:
+def _public_user(user: User) -> JsonObject:
     return {
         "id": user["id"],
         "email": user["email"],
-        "created_at": user.get("created_at"),
-        "email_price_alerts": bool(user.get("email_price_alerts", True)),
-        "display_name": user.get("display_name"),
-        "has_avatar": bool(user.get("has_avatar")),
-        "avatar_at": user.get("avatar_at"),
+        "created_at": user["created_at"],
+        "email_price_alerts": user["email_price_alerts"],
+        "display_name": user["display_name"],
+        "has_avatar": user["has_avatar"],
+        "avatar_at": user["avatar_at"],
     }
 
 
-def _auth_payload(user: dict) -> dict:
+def _auth_payload(user: User) -> JsonObject:
     return {
-        "token": issue_token(user["id"], user["email"], user.get("token_version") or 0),
+        "token": issue_token(user["id"], user["email"], user["token_version"]),
         "user": _public_user(user),
     }
 
@@ -485,7 +511,7 @@ def _clean_invite_role(value: str) -> InviteRole:
     return role
 
 
-def _access(list_id: str, user: dict, minimum: Role = "viewer") -> dict:
+def _access(list_id: str, user: User, minimum: Role = "viewer") -> ListSummary:
     found = db.get_list_for_member(list_id, user["id"])
     if found is None:
         raise HTTPException(404, "Lista não encontrada.")
@@ -494,7 +520,7 @@ def _access(list_id: str, user: dict, minimum: Role = "viewer") -> dict:
     return found
 
 
-def _access_item(item_id: str, user: dict, minimum: Role = "editor") -> dict:
+def _access_item(item_id: str, user: User, minimum: Role = "editor") -> Item:
     item = db.get_item(item_id)
     if item is None:
         raise HTTPException(404, "Item não encontrado.")
@@ -502,7 +528,7 @@ def _access_item(item_id: str, user: dict, minimum: Role = "editor") -> dict:
     return item
 
 
-def _require_category(category_id: str, user: dict, minimum: Role = "editor") -> dict:
+def _require_category(category_id: str, user: User, minimum: Role = "editor") -> Category:
     category = db.get_category(category_id)
     if category is None:
         raise HTTPException(404, "Categoria não encontrada.")
@@ -519,7 +545,7 @@ def _category_on_list(list_id: str, category_id: str | None) -> str | None:
     return category["id"]
 
 
-def _require_item(item_id: str, user: dict) -> dict:
+def _require_item(item_id: str, user: User) -> Item:
     return _access_item(item_id, user, "editor")
 
 
@@ -543,7 +569,7 @@ def _clean_currency(value: str | None) -> str | None:
     return text
 
 
-def _fields_from_extraction(extracted: Extracted, url: str) -> dict:
+def _fields_from_extraction(extracted: Extracted, url: str) -> JsonObject:
     return {
         "image_url": extracted.image_url,
         "price": extracted.price,
@@ -628,9 +654,9 @@ def _record_attempt(
         logger.exception("could not record the scrape attempt for %s", _attempt_domain(url))
 
 
-def _replace_changes(extracted: Extracted, url: str, *, update_name: bool) -> dict:
+def _replace_changes(extracted: Extracted, url: str, *, update_name: bool) -> JsonObject:
     """New link: store, photo and price come only from this page."""
-    changes = {
+    changes: JsonObject = {
         "store": store_name(url),
         "image_url": extracted.image_url,
         "price": extracted.price,
@@ -658,8 +684,8 @@ def _kept_refresh_message(extracted: Extracted) -> str:
     return "Não consegui atualizar agora. Edite o preço ou toque em Tentar de novo."
 
 
-def _refresh_changes(extracted: Extracted, url: str, previous: dict) -> dict:
-    changes: dict = {"store": store_name(url)}
+def _refresh_changes(extracted: Extracted, url: str, previous: Item) -> JsonObject:
+    changes: JsonObject = {"store": store_name(url)}
     if extracted.image_url:
         changes["image_url"] = extracted.image_url
         changes["image_source"] = extracted.image_source
@@ -667,8 +693,8 @@ def _refresh_changes(extracted: Extracted, url: str, previous: dict) -> dict:
         changes["price"] = extracted.price
         changes["currency"] = extracted.currency
         changes["price_source"] = extracted.price_source
-    image = changes.get("image_url", previous.get("image_url"))
-    price = changes.get("price", previous.get("price"))
+    image = changes.get("image_url", previous["image_url"])
+    price = changes.get("price", previous["price"])
     if extracted.image_url is None and extracted.price is None:
         changes["message"] = _kept_refresh_message(extracted)
         changes["status"] = "failed"
@@ -682,12 +708,20 @@ def _refresh_changes(extracted: Extracted, url: str, previous: dict) -> dict:
         changes["status"] = "partial"
         changes["message"] = "Atualizamos o preço, mas a foto continua indisponível."
     changes["scrape_error"] = (extracted.scrape_error or "")[:240] or None
-    if is_block_title(previous.get("name")) or previous.get("name") == PENDING_NAME:
+    if is_block_title(previous["name"]) or previous["name"] == PENDING_NAME:
         _apply_scraped_name(changes, extracted, url, update_name=True)
     return changes
 
 
-def _apply_scrape(item_id: str, url: str, previous: dict | None, *, use_cache: bool, replace: bool = False, update_name: bool = False) -> None:
+def _apply_scrape(
+    item_id: str,
+    url: str,
+    previous: Item | None,
+    *,
+    use_cache: bool,
+    replace: bool = False,
+    update_name: bool = False,
+) -> None:
     token = db.detach_request()
     trigger = "create" if replace or previous is None else "refresh"
     started = time.monotonic()
@@ -738,7 +772,7 @@ def _apply_scrape(item_id: str, url: str, previous: dict | None, *, use_cache: b
 def schedule_scrape(
     item_id: str,
     url: str,
-    previous: dict | None = None,
+    previous: Item | None = None,
     *,
     use_cache: bool = True,
     replace: bool = False,
@@ -758,15 +792,18 @@ def schedule_scrape(
     ).start()
 
 
-def _note_price_change(item: dict) -> None:
-    recorded = db.record_price(item["id"], item["price"], item.get("currency"))
+def _note_price_change(item: Item) -> None:
+    current = item["price"]
+    if current is None:
+        return
+    recorded = db.record_price(item["id"], current, item["currency"])
     last = recorded["previous"]
-    price = float(item["price"])
+    price = float(current)
     if last is None or price > last * 0.99:
         return
     drop = round(last - price, 2)
     title = "O preço caiu"
-    body = f"{item.get('name') or 'Um item'} baixou {drop:.2f}."
+    body = f"{item['name'] or 'Um item'} baixou {drop:.2f}."
     for person in db.editors_of_list(item["list_id"]):
         db.add_notification(person["id"], "price_drop", title, body, item_id=item["id"], list_id=item["list_id"])
         if person["email_price_alerts"]:
@@ -833,14 +870,18 @@ def _email_invite_expiry() -> str:
     return (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
 
 
-def _email_invite_public(invite: dict) -> dict:
+def _email_invite_public(invite: EmailInviteRow) -> JsonObject:
     return {
-        key: invite[key]
-        for key in ("id", "email", "role", "expires_at", "status", "created_at")
+        "id": invite["id"],
+        "email": invite["email"],
+        "role": invite["role"],
+        "expires_at": invite["expires_at"],
+        "status": invite["status"],
+        "created_at": invite["created_at"],
     }
 
 
-def _deliver_email_invite(invite: dict, *, list_name: str, token: str) -> None:
+def _deliver_email_invite(invite: EmailInviteRow, *, list_name: str, token: str) -> None:
     try:
         _send_invitation_email(
             invite["email"],
@@ -857,7 +898,7 @@ def _deliver_email_invite(invite: dict, *, list_name: str, token: str) -> None:
         ) from None
 
 
-def _apply_scraped_name(changes: dict, extracted: Extracted, url: str, *, update_name: bool) -> None:
+def _apply_scraped_name(changes: JsonObject, extracted: Extracted, url: str, *, update_name: bool) -> None:
     if not update_name:
         return
     title = (extracted.title or "").strip()
@@ -892,7 +933,7 @@ def _needs_db(request: Request) -> bool:
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
+async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     _enable_info_logs()
     jwt_secret()
     db.migrate()
@@ -919,11 +960,28 @@ def _cors_origins() -> list[str]:
     return origins
 
 
+class _JsonRoute(APIRoute):
+    """Keeps FastAPI from turning a handler's return annotation into a response model.
+
+    Handlers carry precise return types (rows from `app.rows`, `JsonObject`) for the type checker.
+    Left alone, FastAPI would validate each response against them and rewrite the OpenAPI schema
+    the web and Flutter clients are built from. A route that sets `response_model` keeps it.
+    """
+
+    def __init__(
+        self, path: str, endpoint: Callable[..., Any], *, response_model: Any = Default(None), **kwargs: Any
+    ) -> None:
+        if isinstance(response_model, DefaultPlaceholder):
+            response_model = None
+        super().__init__(path, endpoint, response_model=response_model, **kwargs)
+
+
 app = FastAPI(title="Wishly", lifespan=lifespan)
+app.router.route_class = _JsonRoute
 
 
 @app.middleware("http")
-async def one_db_connection(request: Request, call_next):
+async def one_db_connection(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
     if not _needs_db(request):
         return await call_next(request)
     conn, token = db.begin_request()
@@ -946,7 +1004,7 @@ app.add_middleware(
 
 
 @app.exception_handler(ValueError)
-async def value_error_handler(_request: Request, exc: ValueError):
+async def value_error_handler(_request: Request, exc: ValueError) -> JSONResponse:
     return JSONResponse(status_code=400, content={"detail": str(exc)})
 
 
@@ -966,7 +1024,7 @@ def _proxy_on_cron() -> bool:
 
 
 @app.get("/api/debug/fetch")
-def debug_fetch(url: str, x_wishly_debug: str | None = Header(default=None)):
+def debug_fetch(url: str, x_wishly_debug: str | None = Header(default=None)) -> JsonObject:
     _require_debug(x_wishly_debug)
     ensure_public_url(url)
     started = time.monotonic()
@@ -989,7 +1047,7 @@ def debug_fetch(url: str, x_wishly_debug: str | None = Header(default=None)):
 
 
 @app.get("/api/debug/scrape-report", include_in_schema=False)
-def scrape_report(days: str = "30", x_wishly_debug: str | None = Header(default=None)):
+def scrape_report(days: str = "30", x_wishly_debug: str | None = Header(default=None)) -> ScrapeReport:
     # `days` is checked after the token so the route stays a plain 404 for anyone else.
     _require_debug(x_wishly_debug)
     try:
@@ -1002,7 +1060,7 @@ def scrape_report(days: str = "30", x_wishly_debug: str | None = Header(default=
 
 
 @app.post("/api/cron/check-prices")
-def check_prices(x_cron_secret: str | None = Header(default=None), limit: int = 10):
+def check_prices(x_cron_secret: str | None = Header(default=None), limit: int = 10) -> JsonObject:
     secret = (os.environ.get("WISHLY_CRON_SECRET") or "").strip()
     if not secret:
         raise HTTPException(404, "Não encontrado.")
@@ -1041,7 +1099,7 @@ def check_prices(x_cron_secret: str | None = Header(default=None), limit: int = 
 
 
 @app.get("/api/items/{item_id}/prices")
-def item_prices(item_id: str, user: dict = Depends(current_user)):
+def item_prices(item_id: str, user: User = Depends(current_user)) -> JsonObject:
     _access_item(item_id, user, "viewer")
     points = db.price_history(item_id)
     low = min((point["price"] for point in points), default=None)
@@ -1050,8 +1108,8 @@ def item_prices(item_id: str, user: dict = Depends(current_user)):
 
 
 @app.get("/api/health")
-def health(db_check: str | None = Query(default=None, alias="db")):
-    payload = {"ok": True, "database": db.engine_name()}
+def health(db_check: str | None = Query(default=None, alias="db")) -> JsonObject:
+    payload: JsonObject = {"ok": True, "database": db.engine_name()}
     if db_check == "1":
         started = time.perf_counter()
         conn = db.checkout()
@@ -1065,7 +1123,7 @@ def health(db_check: str | None = Query(default=None, alias="db")):
 
 
 @app.get("/.well-known/assetlinks.json")
-def asset_links():
+def asset_links() -> JSONResponse:
     package = (os.environ.get("ANDROID_PACKAGE") or "com.wishly.app").strip()
     raw = os.environ.get("ANDROID_SHA256_FINGERPRINTS") or ""
     fingerprints = [item.strip() for item in raw.split(",") if item.strip()]
@@ -1086,7 +1144,7 @@ def asset_links():
 
 
 @app.get("/.well-known/apple-app-site-association")
-def apple_app_site_association():
+def apple_app_site_association() -> JSONResponse:
     app_id = (os.environ.get("IOS_APP_ID") or "TEAMID.com.wishly.app").strip()
     return JSONResponse(
         {
@@ -1099,7 +1157,7 @@ def apple_app_site_association():
 
 
 @app.get("/s/{code}")
-def short_link(code: str, request: Request):
+def short_link(code: str, request: Request) -> Response:
     found = db.get_list_by_share_token(code)
     if found is None:
         page = "<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'><title>Link indisponível</title></head><body><p>Esse link não está mais disponível.</p></body></html>"
@@ -1137,7 +1195,7 @@ def short_link(code: str, request: Request):
 
 
 @app.get("/c/{code}")
-def invite_link(code: str, request: Request):
+def invite_link(code: str, request: Request) -> Response:
     found = db.get_invite(code)
     if found is None:
         page = "<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'><title>Convite indisponível</title></head><body><p>Esse convite não está mais disponível.</p></body></html>"
@@ -1178,7 +1236,7 @@ def invite_link(code: str, request: Request):
 
 
 @app.post("/api/auth/register", status_code=201)
-def register(body: AuthBody, _: None = Depends(limit_auth)):
+def register(body: AuthBody, _: None = Depends(limit_auth)) -> JsonObject:
     email = _clean_email(body.email)
     password = _clean_password(body.password)
     user = db.register_user(email, hash_password(password))
@@ -1186,13 +1244,13 @@ def register(body: AuthBody, _: None = Depends(limit_auth)):
 
 
 @app.post("/api/auth/login")
-def login(body: AuthBody, _: None = Depends(limit_auth)):
+def login(body: AuthBody, _: None = Depends(limit_auth)) -> JsonObject:
     email = _clean_email(body.email)
     password = _clean_password(body.password)
     found = db.get_user_by_email(email)
-    password_hash = None if found is None else found.pop("password_hash")
-    if found is None or password_hash is None or not verify_password(password, password_hash):
+    if found is None or not verify_password(password, found["password_hash"]):
         raise HTTPException(401, "E-mail ou senha incorretos.")
+    password_hash = found["password_hash"]
     if password_needs_rehash(password_hash):
         db.set_password_hash(found["id"], hash_password(password))
     return _auth_payload(found)
@@ -1208,24 +1266,23 @@ def _image_media(data: bytes) -> str | None:
     return None
 
 
-def _require_password(user: dict, password: str) -> dict:
+def _require_password(user: User, password: str) -> StoredUser:
     """The stored account, once `password` matches it. Callers reuse it instead of reading it again."""
     found = db.get_user_by_email(user["email"])
-    password_hash = None if found is None else found.get("password_hash")
-    if found is None or password_hash is None or not verify_password(password, password_hash):
+    if found is None or not verify_password(password, found["password_hash"]):
         raise HTTPException(401, "Senha atual incorreta.")
     return found
 
 
 @app.get("/api/me")
 @app.get("/api/auth/me")
-def me(user: dict = Depends(current_user)):
+def me(user: User = Depends(current_user)) -> JsonObject:
     return _public_user(user)
 
 
 @app.patch("/api/me")
 @app.patch("/api/auth/me")
-def patch_me(body: ProfileBody, user: dict = Depends(current_user)):
+def patch_me(body: ProfileBody, user: User = Depends(current_user)) -> JsonObject:
     sent = body.model_fields_set
     stored = user
     if "email_price_alerts" in sent and body.email_price_alerts is not None:
@@ -1245,7 +1302,7 @@ def patch_me(body: ProfileBody, user: dict = Depends(current_user)):
 
 
 @app.post("/api/me/email")
-def change_email(body: EmailChange, user: dict = Depends(current_user), _: None = Depends(limit_account)):
+def change_email(body: EmailChange, user: User = Depends(current_user), _: None = Depends(limit_account)) -> JsonObject:
     email = _clean_email(body.email)
     _require_password(user, body.password or "")
     if email == user["email"]:
@@ -1260,7 +1317,9 @@ def change_email(body: EmailChange, user: dict = Depends(current_user), _: None 
 
 
 @app.post("/api/me/password")
-def change_password(body: PasswordChange, user: dict = Depends(current_user), _: None = Depends(limit_account)):
+def change_password(
+    body: PasswordChange, user: User = Depends(current_user), _: None = Depends(limit_account)
+) -> JsonObject:
     account = _require_password(user, body.current_password or "")
     new_password = _clean_password(body.new_password)
     if verify_password(new_password, account["password_hash"]):
@@ -1272,7 +1331,9 @@ def change_password(body: PasswordChange, user: dict = Depends(current_user), _:
 
 
 @app.put("/api/me/avatar")
-async def put_avatar(request: Request, user: dict = Depends(current_user), _: None = Depends(limit_account)):
+async def put_avatar(
+    request: Request, user: User = Depends(current_user), _: None = Depends(limit_account)
+) -> JsonObject:
     data = await request.body()
     if len(data) > 1_000_000:
         raise HTTPException(400, "A imagem precisa ter no máximo 1 MB.")
@@ -1286,7 +1347,7 @@ async def put_avatar(request: Request, user: dict = Depends(current_user), _: No
 
 
 @app.delete("/api/me/avatar")
-def remove_avatar(user: dict = Depends(current_user), _: None = Depends(limit_account)):
+def remove_avatar(user: User = Depends(current_user), _: None = Depends(limit_account)) -> JsonObject:
     db.delete_avatar(user["id"])
     stored = db.get_user(user["id"])
     if stored is None:
@@ -1295,7 +1356,7 @@ def remove_avatar(user: dict = Depends(current_user), _: None = Depends(limit_ac
 
 
 @app.get("/api/users/{user_id}/avatar")
-def user_avatar(user_id: str, request: Request):
+def user_avatar(user_id: str, request: Request) -> Response:
     found = db.get_avatar(user_id)
     if found is None:
         raise HTTPException(404, "Foto não encontrada.")
@@ -1310,29 +1371,29 @@ def user_avatar(user_id: str, request: Request):
 
 
 @app.get("/api/notifications")
-def get_notifications(user: dict = Depends(current_user)):
+def get_notifications(user: User = Depends(current_user)) -> JsonObject:
     rows = db.notifications_for(user["id"])
     return {"notifications": rows, "unread": sum(1 for row in rows if not row["read"])}
 
 
 @app.post("/api/notifications/read", status_code=204)
-def read_notifications(user: dict = Depends(current_user)):
+def read_notifications(user: User = Depends(current_user)) -> Response:
     db.mark_notifications_read(user["id"])
     return Response(status_code=204)
 
 
 @app.get("/api/lists")
-def get_lists(request: Request, user: dict = Depends(current_user)):
+def get_lists(request: Request, user: User = Depends(current_user)) -> JsonObject:
     return {"lists": [_present_list(item, request) for item in db.lists_for_user(user["id"])]}
 
 
 @app.post("/api/lists", status_code=201)
-def post_list(body: ListBody, request: Request, user: dict = Depends(current_user)):
+def post_list(body: ListBody, request: Request, user: User = Depends(current_user)) -> JsonObject:
     return _present_list(db.create_list(user["id"], _clean_name(body.name)), request)
 
 
 @app.patch("/api/lists/{list_id}")
-def patch_list(list_id: str, body: ListBody, request: Request, user: dict = Depends(current_user)):
+def patch_list(list_id: str, body: ListBody, request: Request, user: User = Depends(current_user)) -> JsonObject:
     _access(list_id, user, "owner")
     updated = db.rename_list(list_id, user["id"], _clean_name(body.name))
     if updated is None:
@@ -1341,7 +1402,7 @@ def patch_list(list_id: str, body: ListBody, request: Request, user: dict = Depe
 
 
 @app.delete("/api/lists/{list_id}", status_code=204)
-def remove_list(list_id: str, user: dict = Depends(current_user)):
+def remove_list(list_id: str, user: User = Depends(current_user)) -> Response:
     _access(list_id, user, "owner")
     if not db.delete_list(list_id, user["id"]):
         raise HTTPException(404, "Lista não encontrada.")
@@ -1352,7 +1413,7 @@ def _new_share_token() -> str:
     return secrets.token_urlsafe(18)
 
 
-def _save_share(list_id: str, user_id: str, token: str | None, code: str | None):
+def _save_share(list_id: str, user_id: str, token: str | None, code: str | None) -> ListSummary:
     try:
         updated = db.set_share(list_id, user_id, token, code)
     except ValueError as exc:
@@ -1363,7 +1424,7 @@ def _save_share(list_id: str, user_id: str, token: str | None, code: str | None)
 
 
 @app.post("/api/lists/{list_id}/share")
-def create_share(list_id: str, request: Request, user: dict = Depends(current_user)):
+def create_share(list_id: str, request: Request, user: User = Depends(current_user)) -> JsonObject:
     current = _access(list_id, user, "owner")
     token = current["share_token"] or _new_share_token()
     code = current["short_code"] or _fresh_short_code(list_id)
@@ -1374,20 +1435,20 @@ def create_share(list_id: str, request: Request, user: dict = Depends(current_us
 
 
 @app.post("/api/lists/{list_id}/share/regenerate")
-def regenerate_share(list_id: str, request: Request, user: dict = Depends(current_user)):
+def regenerate_share(list_id: str, request: Request, user: User = Depends(current_user)) -> JsonObject:
     _access(list_id, user, "owner")
     updated = _save_share(list_id, user["id"], _new_share_token(), _fresh_short_code(list_id))
     return _present_list(updated, request)
 
 
 @app.delete("/api/lists/{list_id}/share", status_code=200)
-def revoke_share(list_id: str, request: Request, user: dict = Depends(current_user)):
+def revoke_share(list_id: str, request: Request, user: User = Depends(current_user)) -> JsonObject:
     _access(list_id, user, "owner")
     updated = _save_share(list_id, user["id"], None, None)
     return _present_list(updated, request)
 
 
-def _save_invite(list_id: str, user_id: str, role: str, code: str | None, request: Request):
+def _save_invite(list_id: str, user_id: str, role: InviteRole, code: str | None, request: Request) -> JsonObject:
     try:
         saved = db.set_invite_code(list_id, role, code)
     except ValueError as exc:
@@ -1401,31 +1462,31 @@ def _save_invite(list_id: str, user_id: str, role: str, code: str | None, reques
 
 
 @app.post("/api/lists/{list_id}/invites/{role}")
-def create_invite(list_id: str, role: str, request: Request, user: dict = Depends(current_user)):
+def create_invite(list_id: str, role: str, request: Request, user: User = Depends(current_user)) -> JsonObject:
     _access(list_id, user, "owner")
-    role = _clean_invite_role(role)
+    invite_role = _clean_invite_role(role)
     current = db.get_list_for_member(list_id, user["id"])
     assert current is not None
-    existing = current["invite_editor_code"] if role == "editor" else current["invite_viewer_code"]
+    existing = current["invite_editor_code"] if invite_role == "editor" else current["invite_viewer_code"]
     if existing:
         return _present_list(current, request)
-    return _save_invite(list_id, user["id"], role, _fresh_invite_code(), request)
+    return _save_invite(list_id, user["id"], invite_role, _fresh_invite_code(), request)
 
 
 @app.post("/api/lists/{list_id}/invites/{role}/regenerate")
-def regenerate_invite(list_id: str, role: str, request: Request, user: dict = Depends(current_user)):
+def regenerate_invite(list_id: str, role: str, request: Request, user: User = Depends(current_user)) -> JsonObject:
     _access(list_id, user, "owner")
     return _save_invite(list_id, user["id"], _clean_invite_role(role), _fresh_invite_code(), request)
 
 
 @app.delete("/api/lists/{list_id}/invites/{role}")
-def disable_invite(list_id: str, role: str, request: Request, user: dict = Depends(current_user)):
+def disable_invite(list_id: str, role: str, request: Request, user: User = Depends(current_user)) -> JsonObject:
     _access(list_id, user, "owner")
     return _save_invite(list_id, user["id"], _clean_invite_role(role), None, request)
 
 
 @app.get("/api/invites/{code}")
-def preview_invite(code: str, user: dict = Depends(current_user)):
+def preview_invite(code: str, user: User = Depends(current_user)) -> JsonObject:
     found = db.get_invite(code)
     if found is None:
         raise HTTPException(404, "Esse convite não está mais disponível.")
@@ -1433,7 +1494,7 @@ def preview_invite(code: str, user: dict = Depends(current_user)):
 
 
 @app.get("/api/invites/{token}/preview", response_model=InvitePreview)
-def preview_any_invite(token: str):
+def preview_any_invite(token: str) -> JsonObject:
     digest = hashlib.sha256(token.encode()).hexdigest()
     email_invite = db.get_email_invite_by_digest(digest)
     if email_invite is not None and email_invite["status"] in {"pending", "failed"}:
@@ -1461,7 +1522,7 @@ def preview_any_invite(token: str):
 
 
 @app.post("/api/invites/{code}/accept")
-def accept_invite(code: str, request: Request, user: dict = Depends(current_user)):
+def accept_invite(code: str, request: Request, user: User = Depends(current_user)) -> JsonObject:
     found = db.get_invite(code)
     if found is not None:
         if found["user_id"] != user["id"]:
@@ -1488,13 +1549,13 @@ def accept_invite(code: str, request: Request, user: dict = Depends(current_user
 
 
 @app.get("/api/lists/{list_id}/members")
-def get_members(list_id: str, user: dict = Depends(current_user)):
+def get_members(list_id: str, user: User = Depends(current_user)) -> JsonObject:
     _access(list_id, user, "viewer")
     return {"members": db.list_members(list_id)}
 
 
 @app.post("/api/lists/{list_id}/members")
-def invite_member(list_id: str, body: MemberBody, user: dict = Depends(current_user)):
+def invite_member(list_id: str, body: MemberBody, user: User = Depends(current_user)) -> JsonObject:
     _access(list_id, user, "owner")
     role = _clean_invite_role(body.role)
     email = _clean_email(body.email)
@@ -1513,8 +1574,8 @@ def invite_member_by_email(
     list_id: str,
     body: MemberBody,
     request: Request,
-    user: dict = Depends(current_user),
-):
+    user: User = Depends(current_user),
+) -> JsonObject:
     found = _access(list_id, user, "owner")
     role = _clean_invite_role(body.role)
     email = _clean_email(body.email)
@@ -1541,7 +1602,7 @@ def invite_member_by_email(
 
 
 @app.get("/api/lists/{list_id}/email-invites", response_model=EmailInviteListResponse)
-def list_email_invites(list_id: str, user: dict = Depends(current_user)):
+def list_email_invites(list_id: str, user: User = Depends(current_user)) -> JsonObject:
     _access(list_id, user, "owner")
     invites = [
         _email_invite_public(invite)
@@ -1559,8 +1620,8 @@ def resend_email_invite(
     list_id: str,
     invite_id: str,
     request: Request,
-    user: dict = Depends(current_user),
-):
+    user: User = Depends(current_user),
+) -> JsonObject:
     found = _access(list_id, user, "owner")
     invite = next(
         (
@@ -1588,7 +1649,7 @@ def resend_email_invite(
 
 
 @app.delete("/api/lists/{list_id}/email-invites/{invite_id}", status_code=204)
-def cancel_email_invite(list_id: str, invite_id: str, user: dict = Depends(current_user)):
+def cancel_email_invite(list_id: str, invite_id: str, user: User = Depends(current_user)) -> Response:
     _access(list_id, user, "owner")
     invite = next(
         (
@@ -1606,7 +1667,9 @@ def cancel_email_invite(list_id: str, invite_id: str, user: dict = Depends(curre
 
 
 @app.patch("/api/lists/{list_id}/members/{member_id}")
-def change_member_role(list_id: str, member_id: str, body: RoleBody, user: dict = Depends(current_user)):
+def change_member_role(
+    list_id: str, member_id: str, body: RoleBody, user: User = Depends(current_user)
+) -> JsonObject:
     _access(list_id, user, "owner")
     role = _clean_invite_role(body.role)
     if not db.set_member_role(list_id, member_id, role):
@@ -1615,7 +1678,7 @@ def change_member_role(list_id: str, member_id: str, body: RoleBody, user: dict 
 
 
 @app.delete("/api/lists/{list_id}/members/{member_id}")
-def remove_member(list_id: str, member_id: str, user: dict = Depends(current_user)):
+def remove_member(list_id: str, member_id: str, user: User = Depends(current_user)) -> JsonObject:
     _access(list_id, user, "owner")
     if member_id == user["id"]:
         raise HTTPException(400, "O dono não sai da lista por aqui. Exclua a lista se quiser encerrá-la.")
@@ -1625,7 +1688,7 @@ def remove_member(list_id: str, member_id: str, user: dict = Depends(current_use
 
 
 @app.post("/api/lists/{list_id}/leave", status_code=204)
-def leave_list(list_id: str, user: dict = Depends(current_user)):
+def leave_list(list_id: str, user: User = Depends(current_user)) -> Response:
     found = _access(list_id, user, "viewer")
     if found["role"] == "owner":
         raise HTTPException(400, "O dono não pode sair da lista. Exclua a lista se quiser encerrá-la.")
@@ -1635,10 +1698,12 @@ def leave_list(list_id: str, user: dict = Depends(current_user)):
 
 
 @app.patch("/api/lists/{list_id}/settings")
-def patch_list_settings(list_id: str, body: ListSettings, request: Request, user: dict = Depends(current_user)):
+def patch_list_settings(
+    list_id: str, body: ListSettings, request: Request, user: User = Depends(current_user)
+) -> JsonObject:
     _access(list_id, user, "owner")
     sent = body.model_fields_set
-    fields: dict = {}
+    fields: JsonObject = {}
     if "reservations_enabled" in sent and body.reservations_enabled is not None:
         fields["reservations_enabled"] = 1 if body.reservations_enabled else 0
     if "show_reservations" in sent and body.show_reservations is not None:
@@ -1656,7 +1721,7 @@ def patch_list_settings(list_id: str, body: ListSettings, request: Request, user
 
 
 @app.get("/api/lists/{list_id}/items")
-def get_items(list_id: str, request: Request, user: dict = Depends(current_user)):
+def get_items(list_id: str, request: Request, user: User = Depends(current_user)) -> JsonObject:
     found = _access(list_id, user, "viewer")
     items = _attach_history(
         _present_items(
@@ -1678,7 +1743,7 @@ def get_items(list_id: str, request: Request, user: dict = Depends(current_user)
 
 
 @app.post("/api/lists/{list_id}/categories", status_code=201)
-def post_category(list_id: str, body: CategoryBody, user: dict = Depends(current_user)):
+def post_category(list_id: str, body: CategoryBody, user: User = Depends(current_user)) -> Category:
     _access(list_id, user, "editor")
     name = _clean_name(body.name)
     parent_id = _category_on_list(list_id, body.parent_id)
@@ -1689,12 +1754,12 @@ def post_category(list_id: str, body: CategoryBody, user: dict = Depends(current
 
 
 @app.patch("/api/categories/{category_id}")
-def patch_category(category_id: str, body: CategoryUpdate, user: dict = Depends(current_user)):
+def patch_category(category_id: str, body: CategoryUpdate, user: User = Depends(current_user)) -> Category:
     category = _require_category(category_id, user)
     sent = body.model_fields_set
     if "name" not in sent and "parent_id" not in sent:
         raise HTTPException(400, "Informe um nome.")
-    changes: dict = {}
+    changes: JsonObject = {}
     if "name" in sent:
         changes["name"] = _clean_name(body.name or "")
     if "parent_id" in sent:
@@ -1709,7 +1774,7 @@ def patch_category(category_id: str, body: CategoryUpdate, user: dict = Depends(
 
 
 @app.delete("/api/categories/{category_id}", status_code=204)
-def remove_category(category_id: str, user: dict = Depends(current_user)):
+def remove_category(category_id: str, user: User = Depends(current_user)) -> Response:
     _require_category(category_id, user)
     if not db.delete_category(category_id):
         raise HTTPException(404, "Categoria não encontrada.")
@@ -1717,7 +1782,7 @@ def remove_category(category_id: str, user: dict = Depends(current_user)):
 
 
 @app.post("/api/lists/{list_id}/categories/reorder")
-def reorder_categories(list_id: str, body: CategoryOrder, user: dict = Depends(current_user)):
+def reorder_categories(list_id: str, body: CategoryOrder, user: User = Depends(current_user)) -> JsonObject:
     _access(list_id, user, "editor")
     try:
         if "parent_id" in body.model_fields_set:
@@ -1729,7 +1794,7 @@ def reorder_categories(list_id: str, body: CategoryOrder, user: dict = Depends(c
 
 
 @app.post("/api/lists/{list_id}/items/reorder")
-def reorder_list_items(list_id: str, body: ItemOrder, user: dict = Depends(current_user)):
+def reorder_list_items(list_id: str, body: ItemOrder, user: User = Depends(current_user)) -> JsonObject:
     _access(list_id, user, "editor")
     try:
         db.reorder_items(list_id, body.ids)
@@ -1739,7 +1804,9 @@ def reorder_list_items(list_id: str, body: ItemOrder, user: dict = Depends(curre
 
 
 @app.post("/api/lists/{list_id}/items", status_code=201)
-def create_item(list_id: str, body: ItemCreate, user: dict = Depends(current_user), _: None = Depends(limit_scrape)):
+def create_item(
+    list_id: str, body: ItemCreate, user: User = Depends(current_user), _: None = Depends(limit_scrape)
+) -> JsonObject:
     _access(list_id, user, "editor")
     typed = " ".join((body.name or "").split())
     name = _clean_name(typed) if typed else PENDING_NAME
@@ -1787,10 +1854,10 @@ def create_item(list_id: str, body: ItemCreate, user: dict = Depends(current_use
 
 
 @app.patch("/api/items/{item_id}")
-def patch_item(item_id: str, body: ItemUpdate, user: dict = Depends(current_user)):
+def patch_item(item_id: str, body: ItemUpdate, user: User = Depends(current_user)) -> JsonObject:
     current = _require_item(item_id, user)
     sent = body.model_fields_set
-    changes: dict = {}
+    changes: JsonObject = {}
     new_url = None
     if "url" in sent:
         new_url = (body.url or "").strip()
@@ -1893,7 +1960,9 @@ def patch_item(item_id: str, body: ItemUpdate, user: dict = Depends(current_user
 
 
 @app.post("/api/items/{item_id}/refresh")
-def refresh_item(item_id: str, user: dict = Depends(current_user), _: None = Depends(limit_scrape)):
+def refresh_item(
+    item_id: str, user: User = Depends(current_user), _: None = Depends(limit_scrape)
+) -> JsonObject:
     current = _require_item(item_id, user)
     pending = db.update_item(item_id, {"status": "pending", "message": "Atualizando a página da loja…"})
     if pending is None:
@@ -1903,7 +1972,7 @@ def refresh_item(item_id: str, user: dict = Depends(current_user), _: None = Dep
 
 
 @app.post("/api/items/{item_id}/reservation")
-def member_reserve(item_id: str, body: ReserveBody, user: dict = Depends(current_user)):
+def member_reserve(item_id: str, body: ReserveBody, user: User = Depends(current_user)) -> JsonObject:
     item = _access_item(item_id, user, "viewer")
     if item["reserved"]:
         raise HTTPException(409, "Alguém já marcou este item.")
@@ -1923,7 +1992,7 @@ def member_reserve(item_id: str, body: ReserveBody, user: dict = Depends(current
 
 
 @app.delete("/api/items/{item_id}/reservation", status_code=204)
-def owner_clear_reservation(item_id: str, user: dict = Depends(current_user)):
+def owner_clear_reservation(item_id: str, user: User = Depends(current_user)) -> Response:
     item = _access_item(item_id, user, "viewer")
     membership = db.get_list_for_member(item["list_id"], user["id"])
     if membership and membership["role"] == "viewer" and item.get("reserved_by") != user["id"]:
@@ -1936,7 +2005,7 @@ def owner_clear_reservation(item_id: str, user: dict = Depends(current_user)):
 
 
 @app.delete("/api/items/{item_id}", status_code=204)
-def remove_item(item_id: str, user: dict = Depends(current_user)):
+def remove_item(item_id: str, user: User = Depends(current_user)) -> Response:
     _access_item(item_id, user, "editor")
     if not db.delete_item(item_id):
         raise HTTPException(404, "Item não encontrado.")
@@ -1944,15 +2013,16 @@ def remove_item(item_id: str, user: dict = Depends(current_user)):
 
 
 @app.get("/api/share/{token}")
-def share_view(token: str, x_claims: str | None = Header(default=None)):
+def share_view(token: str, x_claims: str | None = Header(default=None)) -> JsonObject:
     found = db.get_list_by_share_token(token)
     if found is None:
         raise HTTPException(404, "Esse link não está mais disponível.")
     claims = _claims(x_claims)
-    items = _present_items(found.pop("items"), member=False, user_id=None, claims=claims)
+    items = _present_items(found["items"], member=False, user_id=None, claims=claims)
     totals, purchased_totals, unpriced = _split_totals(items)
     return {
-        "list": {"name": found["name"], "share_path": found.get("share_path") or f"/l/{token}"},
+        # The row has no share_path (the list payload builds it for members), so the path is always the token's.
+        "list": {"name": found["name"], "share_path": f"/l/{token}"},
         "categories": db.list_categories(found["id"]),
         "items": items,
         "totals": totals,
@@ -1962,7 +2032,7 @@ def share_view(token: str, x_claims: str | None = Header(default=None)):
 
 
 @app.post("/api/share/{token}/items/{item_id}/reservation")
-def reserve_item(token: str, item_id: str, body: ReserveBody):
+def reserve_item(token: str, item_id: str, body: ReserveBody) -> JsonObject:
     found = db.get_list_by_share_token(token)
     if found is None:
         raise HTTPException(404, "Esse link não está mais disponível.")
@@ -1988,7 +2058,7 @@ def reserve_item(token: str, item_id: str, body: ReserveBody):
 
 
 @app.delete("/api/share/{token}/items/{item_id}/reservation", status_code=204)
-def clear_reservation(token: str, item_id: str, x_claim_token: str | None = Header(default=None)):
+def clear_reservation(token: str, item_id: str, x_claim_token: str | None = Header(default=None)) -> Response:
     found = db.get_list_by_share_token(token)
     if found is None:
         raise HTTPException(404, "Esse link não está mais disponível.")
@@ -2002,13 +2072,13 @@ def clear_reservation(token: str, item_id: str, x_claim_token: str | None = Head
 
 
 @app.get("/api/items/{item_id}/image")
-def item_image(item_id: str, user: dict = Depends(current_user)):
+def item_image(item_id: str, user: User = Depends(current_user)) -> Response:
     item = _access_item(item_id, user, "viewer")
     return _image_response(item)
 
 
 @app.get("/api/share/{token}/items/{item_id}/image")
-def shared_item_image(token: str, item_id: str):
+def shared_item_image(token: str, item_id: str) -> Response:
     found = db.get_list_by_share_token(token)
     if found is None:
         raise HTTPException(404, "Esse link não está mais disponível.")
@@ -2018,11 +2088,12 @@ def shared_item_image(token: str, item_id: str):
     return _image_response(item)
 
 
-def _image_response(item: dict):
-    if not item.get("image_url"):
+def _image_response(item: Item) -> Response:
+    image_url = item["image_url"]
+    if not image_url:
         raise HTTPException(404, "Imagem indisponível.")
     item_id = item["id"]
-    key = (item_id, item["image_url"])
+    key = (item_id, image_url)
     with _image_lock:
         cached = _image_cache.get(key)
         if cached:
@@ -2030,7 +2101,7 @@ def _image_response(item: dict):
             content, media = cached
             return Response(content, media_type=media, headers={"Cache-Control": "public, max-age=86400"})
     try:
-        content, media = fetch_image(item["image_url"], referer=item["url"])
+        content, media = fetch_image(image_url, referer=item["url"])
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except Exception as exc:

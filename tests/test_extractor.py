@@ -1,6 +1,7 @@
 import logging
 import socket
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -157,7 +158,7 @@ def test_amazon_media_image_is_used_when_the_buy_box_is_missing():
     <body><img src="https://m.media-amazon.com/images/I/71example._AC_SL1500_.jpg"></body></html>
     """
     result = extract_html(html, "https://www.amazon.com.br/dp/B0EXAMPLE")
-    assert result.image_url.endswith("_AC_SL1500_.jpg")
+    assert (result.image_url or "").endswith("_AC_SL1500_.jpg")
     assert result.message == PARSE_MESSAGE
 
 
@@ -228,7 +229,7 @@ def test_mercadolivre_andes_markup():
     assert result.price == 1299.90
     assert result.currency == "BRL"
     assert result.price_source == "html:mercadolivre"
-    assert "mlstatic.com" in result.image_url
+    assert "mlstatic.com" in (result.image_url or "")
 
 
 def test_next_data_product():
@@ -247,7 +248,7 @@ def test_next_data_product():
     assert result.status == "ok"
     assert result.price == 1034.1
     assert result.currency == "BRL"
-    assert result.image_url.endswith("kindle-large.jpg")
+    assert (result.image_url or "").endswith("kindle-large.jpg")
     assert result.price_source == "json:next-data"
 
 
@@ -353,7 +354,7 @@ def test_kabum_catalog_prefers_discount_and_cleans_title():
     assert result.price == 1788.8
     assert result.currency == "BRL"
     assert result.title == "Smart Tv 50u7066"
-    assert result.image_url.endswith("xlarge.jpg")
+    assert (result.image_url or "").endswith("xlarge.jpg")
     assert result.price_source == "kabum-api"
 
 
@@ -443,7 +444,7 @@ class _FakeProxyClient:
     def __exit__(self, *exc):
         return False
 
-    def get(self, endpoint, params=None):
+    def get(self, endpoint, params):
         class Response:
             url = f"{endpoint}?api_key=SEGREDO-DA-CHAVE&url={params['url']}"
             status_code = 200
@@ -532,6 +533,11 @@ def test_private_urls_are_rejected():
 # --- Link rules, redirects and byte limits (no network: DNS and transports are faked) ---
 
 PUBLIC_IP = "93.184.215.14"
+
+
+def _duck(fake: object) -> Any:
+    """Hand a hand-written fake to code that is typed for a library object."""
+    return fake
 
 
 def _fake_dns(monkeypatch, table: dict[str, list[str]]) -> None:
@@ -679,25 +685,26 @@ def test_curl_hop_pins_checked_addresses_and_refuses_an_internal_peer():
             self.ip = ip
             self.curl_options = None
             self.calls = []
-            self.response = None
+            self.responses = []
 
         def get(self, url, **kwargs):
             self.calls.append(kwargs)
-            self.response = Response(self.ip)
-            return self.response
+            response = Response(self.ip)
+            self.responses.append(response)
+            return response
 
     good = Session(PUBLIC_IP)
-    hop = _curl_hop(good, "chrome131", {}, 5, 100)("https://loja.example/p", target)
+    hop = _curl_hop(_duck(good), "chrome131", {}, 5, 100)("https://loja.example/p", target)
     assert hop.body.startswith(b"<html>")
     assert good.curl_options == {CurlOpt.RESOLVE: [f"loja.example:443:{PUBLIC_IP},[2606:4700::1]"]}
     assert good.calls[0]["allow_redirects"] is False
     assert good.calls[0]["stream"] is True
-    assert good.response.closed
+    assert good.responses[0].closed
 
     bad = Session("10.1.2.3")
     with pytest.raises(ValueError, match="rede interna"):
-        _curl_hop(bad, "chrome131", {}, 5, 100)("https://loja.example/p", target)
-    assert bad.response.closed
+        _curl_hop(_duck(bad), "chrome131", {}, 5, 100)("https://loja.example/p", target)
+    assert bad.responses[0].closed
 
 
 def test_httpx_peer_check_refuses_an_internal_address():
@@ -712,9 +719,9 @@ def test_httpx_peer_check_refuses_an_internal_address():
         def __init__(self, address):
             self.extensions = {"network_stream": Stream(address)}
 
-    _check_httpx_peer(Response((PUBLIC_IP, 443)), "loja.example")
+    _check_httpx_peer(_duck(Response((PUBLIC_IP, 443))), "loja.example")
     with pytest.raises(ValueError, match="rede interna"):
-        _check_httpx_peer(Response(("127.0.0.1", 443)), "loja.example")
+        _check_httpx_peer(_duck(Response(("127.0.0.1", 443))), "loja.example")
 
     class NoStream:
         extensions: dict = {}
@@ -729,7 +736,7 @@ def test_httpx_peer_check_refuses_an_internal_address():
     # Without the connected address the body is never read.
     for response in (NoStream(), BrokenStream(), Response(None)):
         with pytest.raises(fetch_module.UnverifiedPeer):
-            _check_httpx_peer(response, "loja.example")
+            _check_httpx_peer(_duck(response), "loja.example")
 
 
 def test_unverified_httpx_peer_is_a_network_failure_not_a_page(monkeypatch):
@@ -757,10 +764,10 @@ def test_extraction_results_are_immutable():
 
     result = extract_html("<html><head><title>Copo</title></head></html>", "https://loja.example/p/1")
     with pytest.raises(dataclasses.FrozenInstanceError):
-        result.price = 10.0  # type: ignore[misc]
+        setattr(result, "price", 10.0)
     fetched = FetchResult(True, "https://loja.example/p/1", "https://loja.example/p/1", 200, "<html></html>", None, "test")
     with pytest.raises(dataclasses.FrozenInstanceError):
-        fetched.html = "outra"  # type: ignore[misc]
+        setattr(fetched, "html", "outra")
 
 
 def _mock_httpx(monkeypatch, handler):
@@ -943,9 +950,9 @@ class _RecordingProxyClient:
     def __exit__(self, *exc):
         return False
 
-    def get(self, endpoint, params=None):
-        _RecordingProxyClient.calls.append({"endpoint": endpoint, "params": dict(params or {}), "timeout": self.kwargs.get("timeout")})
-        status, content = _RecordingProxyClient.answer
+    def get(self, endpoint, params):
+        _RecordingProxyClient.calls.append({"endpoint": endpoint, "params": dict(params), "timeout": self.kwargs.get("timeout")})
+        status, body = _RecordingProxyClient.answer
         if status is None:
             raise httpx.ConnectError(f"failed {endpoint}?api_key={params.get('api_key')}")
 
@@ -953,8 +960,8 @@ class _RecordingProxyClient:
             url = f"{endpoint}?api_key={params.get('api_key')}&url={params['url']}"
             status_code = status
             headers = {"content-type": "text/html"}
+            content = body
 
-        Response.content = content
         return Response()
 
 
