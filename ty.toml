@@ -1,5 +1,5 @@
 # Type checking with ty (https://docs.astral.sh/ty/). Run: ty check
-# Covers the whole API package. Tests, Alembic revisions and scripts are not checked yet.
+# Covers the API package, the tests, the Alembic revisions and the scripts.
 
 [environment]
 # The version in the Dockerfile that runs on Render.
@@ -8,6 +8,9 @@ python-version = "3.12"
 [src]
 include = [
   "app",
+  "tests",
+  "alembic",
+  "scripts",
 ]
 
 [analysis]

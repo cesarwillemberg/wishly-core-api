@@ -9,6 +9,7 @@ import secrets
 
 import sqlalchemy as sa
 from alembic import op
+from sqlalchemy.engine import Connection
 
 revision = "002_short_codes"
 down_revision = "001_accounts"
@@ -18,7 +19,7 @@ depends_on = None
 _ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 
-def _fresh_code(bind, used: set[str]) -> str:
+def _fresh_code(bind: Connection, used: set[str]) -> str:
     for _ in range(30):
         code = "".join(secrets.choice(_ALPHABET) for _ in range(7))
         if code in used:
