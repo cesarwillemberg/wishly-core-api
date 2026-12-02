@@ -3,10 +3,14 @@ import logging
 import sqlite3
 from dataclasses import replace
 from datetime import datetime, timezone
+from typing import TypeVar
 
 import pytest
+from fastapi.testclient import TestClient
 
 from app.extractor import Extracted
+
+_T = TypeVar("_T")
 
 
 def _ok(url="https://www.kabum.com.br/produto/1"):
@@ -22,6 +26,12 @@ def _ok(url="https://www.kabum.com.br/produto/1"):
         http_status=200,
         final_url=url,
     )
+
+
+def _found(value: _T | None) -> _T:
+    """Narrow a lookup that must have found something, so the failure reads as a failed assert."""
+    assert value is not None
+    return value
 
 
 def _saved(client, headers, list_id, item_id):
@@ -836,14 +846,14 @@ def test_db_email_invite_rotation_and_status_transitions(tmp_path, monkeypatch):
     assert rotated["id"] == created["id"]
     assert rotated["role"] == "viewer"
     assert database.get_email_invite_by_digest("digest-1") is None
-    assert database.get_email_invite_by_digest("digest-2")["id"] == created["id"]
+    assert _found(database.get_email_invite_by_digest("digest-2"))["id"] == created["id"]
     assert "token_digest" not in database.list_email_invites(list_id)[0]
     rotated_again = database.rotate_email_invite(
         list_id, created["id"], "digest-rotation", future
     )
-    assert rotated_again["id"] == created["id"]
+    assert _found(rotated_again)["id"] == created["id"]
     assert database.get_email_invite_by_digest("digest-2") is None
-    assert database.get_email_invite_by_digest("digest-rotation")["id"] == created["id"]
+    assert _found(database.get_email_invite_by_digest("digest-rotation"))["id"] == created["id"]
 
     with database.connect() as conn:
         assert conn.execute(
@@ -860,7 +870,7 @@ def test_db_email_invite_rotation_and_status_transitions(tmp_path, monkeypatch):
         )
     with pytest.raises(ValueError):
         database.set_email_invite_status(unregistered["id"], "not-a-status")
-    assert database.get_email_invite_by_digest("digest-unregistered")["status"] == "pending"
+    assert _found(database.get_email_invite_by_digest("digest-unregistered"))["status"] == "pending"
     assert all(member["user_id"] != other_user["id"] for member in database.list_members(list_id))
 
     assert database.accept_email_invite(created["id"], invitee["id"]) is True
@@ -1214,14 +1224,14 @@ def test_email_invite_lifecycle_and_email_bound_acceptance(client, monkeypatch):
 
     wrong_user = client.post(f"/api/invites/{token}/accept", headers=caio)
     assert wrong_user.status_code == 403
-    assert db.get_email_invite_by_digest(digest)["status"] == "pending"
+    assert _found(db.get_email_invite_by_digest(digest))["status"] == "pending"
     dina, dina_user = _auth(client, "dina@example.com")
     accepted = client.post(f"/api/invites/{token}/accept", headers=dina)
     assert accepted.status_code == 200
     assert accepted.json()["role"] == "editor"
     repeated = client.post(f"/api/invites/{token}/accept", headers=dina)
     assert repeated.status_code == 200
-    assert db.get_list_for_member(list_id, dina_user["id"])["role"] == "editor"
+    assert _found(db.get_list_for_member(list_id, dina_user["id"]))["role"] == "editor"
     assert client.get(f"/api/invites/{token}/preview").status_code == 404
 
     generic = client.post(f"/api/lists/{list_id}/invites/viewer", headers=ana).json()
@@ -1747,6 +1757,7 @@ def _track_open_connections(monkeypatch):
         conn = real_checkout()
         state["open"] += 1
         release = conn._release
+        assert release is not None
 
         def counted_release():
             state["open"] -= 1
@@ -2216,3 +2227,59 @@ def test_price_email_failure_logs_the_account_not_the_address(monkeypatch, caplo
         _send_price_email("pessoa@example.com", "O preço caiu", "TV baixou 10.00.", user_id="user-123")
     assert "http=422" in caplog.text
     assert "pessoa@example.com" not in caplog.text
+
+
+def test_password_change_refuses_the_current_password_and_reads_the_account_once(client, monkeypatch):
+    from app import db
+
+    headers, _user = _auth(client, "senha-igual@example.com")
+    lookups = []
+    real_lookup = db.get_user_by_email
+
+    def counted(email):
+        lookups.append(email)
+        return real_lookup(email)
+
+    monkeypatch.setattr(db, "get_user_by_email", counted)
+    wrong = client.post(
+        "/api/me/password",
+        json={"current_password": "errada-demais", "new_password": "senha-nova-1"},
+        headers=headers,
+    )
+    assert wrong.status_code == 401
+    lookups.clear()
+    same = client.post(
+        "/api/me/password",
+        json={"current_password": "senha-forte", "new_password": "senha-forte"},
+        headers=headers,
+    )
+    assert same.status_code == 400
+    assert same.json()["detail"] == "Escolha uma senha diferente da atual."
+    assert lookups == ["senha-igual@example.com"]
+    assert client.get("/api/me", headers=headers).status_code == 200
+
+
+def test_return_annotations_do_not_become_response_models():
+    from fastapi import FastAPI
+
+    from app.main import _JsonRoute, app
+
+    probe = FastAPI()
+    probe.router.route_class = _JsonRoute
+
+    @probe.get("/typed")
+    def typed() -> dict[str, int]:
+        return {"n": 1}
+
+    @probe.get("/explicit", response_model=dict[str, str])
+    def explicit() -> dict[str, int]:
+        return {"n": 1}
+
+    paths = probe.openapi()["paths"]
+    assert paths["/typed"]["get"]["responses"]["200"]["content"]["application/json"]["schema"] == {}
+    assert paths["/explicit"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["type"] == "object"
+    # An annotated handler is not validated against its annotation either.
+    assert TestClient(probe).get("/typed").json() == {"n": 1}
+    # The real routes keep the empty response schema the web and Flutter clients were generated from.
+    lists = app.openapi()["paths"]["/api/lists"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+    assert lists == {}

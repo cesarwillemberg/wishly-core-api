@@ -1,0 +1,217 @@
+"""Shapes of the dictionaries that `app.db` hands to the routes.
+
+They are TypedDicts, so at run time they stay plain dicts and nothing about the JSON the
+clients receive changes. Their only job is to let the type checker catch a misspelled key or
+a missing `None` check. Dictionaries the routes build for the clients (a list with its share
+links, an item with its reservation labels) are not rows and stay `dict[str, Any]`.
+"""
+
+from __future__ import annotations
+
+from typing import Literal, TypedDict
+
+# Roles on a list. Request bodies keep `role: str` and go through `_clean_invite_role`, so a bad
+# value answers 400 with the pt-BR message the clients show instead of Pydantic's 422.
+Role = Literal["owner", "editor", "viewer"]
+InviteRole = Literal["editor", "viewer"]
+EmailInviteStatus = Literal["pending", "failed", "accepted", "cancelled", "expired"]
+
+
+class Money(TypedDict):
+    """One total in one currency. `currency` is None for items saved without one."""
+
+    currency: str | None
+    amount: float
+
+
+class User(TypedDict):
+    id: str
+    email: str
+    created_at: str
+    email_price_alerts: bool
+    display_name: str | None
+    token_version: int
+    has_avatar: bool
+    avatar_at: str | None
+
+
+class StoredUser(User):
+    """A user read for a password check. `password_hash` never leaves the API."""
+
+    password_hash: str
+
+
+class Avatar(TypedDict):
+    content: bytes
+    media_type: str
+    updated_at: str
+
+
+class Profile(TypedDict):
+    label: str
+    has_avatar: bool
+    avatar_at: str | None
+
+
+class Member(TypedDict):
+    user_id: str
+    email: str
+    label: str
+    initials: str
+    role: Role
+    has_avatar: bool
+    avatar_at: str | None
+
+
+class Editor(TypedDict):
+    """A person who can be told about a price drop."""
+
+    id: str
+    email: str
+    role: Role
+    email_price_alerts: bool
+
+
+class Item(TypedDict):
+    id: str
+    list_id: str
+    category_id: str | None
+    name: str
+    url: str
+    image_url: str | None
+    price: float | None
+    currency: str | None
+    store: str | None
+    status: str
+    message: str | None
+    scrape_error: str | None
+    image_source: str | None
+    price_source: str | None
+    reserved: bool
+    reserved_label: str | None
+    reserved_token_hash: str | None
+    reserved_at: str | None
+    reserved_by: str | None
+    added_by: str | None
+    purchased: bool
+    purchased_at: str | None
+    purchased_by: str | None
+    priority: str
+    position: int
+    note: str | None
+    color: str | None
+    size_label: str | None
+    voltage: str | None
+    quantity: int | None
+    created_at: str
+    updated_at: str
+
+
+class Category(TypedDict):
+    id: str
+    list_id: str
+    parent_id: str | None
+    name: str
+    position: int
+    created_at: str
+    updated_at: str
+
+
+class ListBase(TypedDict):
+    id: str
+    name: str
+    user_id: str
+    share_token: str | None
+    short_code: str | None
+    item_count: int
+    unpriced_count: int
+    totals: list[Money]
+    purchased_totals: list[Money]
+    created_at: str
+    updated_at: str
+
+
+class ListSummary(ListBase):
+    """A list as one of its members sees it."""
+
+    role: Role
+    members: list[Member]
+    invite_editor_code: str | None
+    invite_viewer_code: str | None
+    reservations_enabled: bool
+    show_reservations: bool
+    budget: float | None
+    budget_currency: str | None
+
+
+class SharedList(ListBase):
+    """A list read through its public share link."""
+
+    reservations_enabled: bool
+    items: list[Item]
+
+
+class InvitedList(ListBase):
+    """A list read through one of its invite links."""
+
+    items: list[Item]
+    invite_role: InviteRole
+
+
+class EmailInviteRow(TypedDict):
+    id: str
+    list_id: str
+    email: str
+    role: InviteRole
+    expires_at: str
+    status: EmailInviteStatus
+    created_at: str
+    updated_at: str
+    accepted_by: str | None
+    accepted_at: str | None
+
+
+class Notification(TypedDict):
+    id: str
+    kind: str
+    title: str
+    body: str
+    item_id: str | None
+    list_id: str | None
+    read: bool
+    created_at: str
+
+
+class PricePoint(TypedDict):
+    price: float
+    currency: str | None
+    checked_at: str
+
+
+class PriceRecord(TypedDict):
+    """What `record_price` knew before it stored the new sample."""
+
+    previous: float | None
+    first: float | None
+    currency: str | None
+
+
+class DomainReport(TypedDict):
+    domain: str
+    total: int
+    ok: int
+    partial: int
+    failed: int
+    kinds: dict[str, int]
+    price_found: int
+    image_found: int
+    proxy_used: int
+    proxy_success: int
+    avg_duration_ms: int | None
+
+
+class ScrapeReport(TypedDict):
+    days: int
+    since: str
+    total: int
+    domains: list[DomainReport]
