@@ -1027,10 +1027,14 @@ def update_item(item_id: str, fields: dict) -> dict | None:
     return get_item(item_id)
 
 
+MAX_CATEGORY_DEPTH = 5
+
+
 def row_to_category(row) -> dict:
     return {
         "id": row["id"],
         "list_id": row["list_id"],
+        "parent_id": row["parent_id"] if "parent_id" in row.keys() else None,
         "name": row["name"],
         "position": int(row["position"]),
         "created_at": row["created_at"],
@@ -1053,47 +1057,174 @@ def get_category(category_id: str) -> dict | None:
     return row_to_category(row) if row else None
 
 
-def create_category(list_id: str, name: str) -> dict:
+def _category_parents(conn, list_id: str) -> dict[str, str | None]:
+    """Map every category of a list to its parent, for tree checks done in Python."""
+    rows = conn.execute("SELECT id, parent_id FROM categories WHERE list_id = ?", (list_id,)).fetchall()
+    return {row["id"]: row["parent_id"] for row in rows}
+
+
+def _category_depth(parents: dict[str, str | None], category_id: str | None) -> int:
+    """Levels from the root down to the category; a root category is 1, no category is 0."""
+    depth = 0
+    seen: set[str] = set()
+    while category_id is not None and category_id in parents and category_id not in seen:
+        seen.add(category_id)
+        depth += 1
+        category_id = parents[category_id]
+    return depth
+
+
+def _category_descendants(parents: dict[str, str | None], category_id: str) -> set[str]:
+    children: dict[str, list[str]] = {}
+    for child, parent in parents.items():
+        if parent is not None:
+            children.setdefault(parent, []).append(child)
+    found: set[str] = set()
+    pending = list(children.get(category_id, []))
+    while pending:
+        current = pending.pop()
+        if current in found or current == category_id:
+            continue
+        found.add(current)
+        pending.extend(children.get(current, []))
+    return found
+
+
+def _category_height(parents: dict[str, str | None], category_id: str) -> int:
+    """Levels in the subtree that starts at the category, the category included."""
+    base = _category_depth(parents, category_id)
+    deepest = base
+    for descendant in _category_descendants(parents, category_id):
+        deepest = max(deepest, _category_depth(parents, descendant))
+    return deepest - base + 1
+
+
+def _next_category_position(conn, list_id: str) -> int:
+    row = conn.execute(
+        "SELECT COALESCE(MAX(position), -1) + 1 AS n FROM categories WHERE list_id = ?",
+        (list_id,),
+    ).fetchone()
+    return _count(row)
+
+
+def _too_deep() -> ValueError:
+    return ValueError(f"As categorias podem ter no máximo {MAX_CATEGORY_DEPTH} níveis.")
+
+
+def create_category(list_id: str, name: str, parent_id: str | None = None) -> dict:
+    """Add a category at the end of its siblings. The caller checks that the parent is on the list."""
     now = utc_now()
     category_id = str(uuid4())
     with connect() as conn:
-        current = _count(conn.execute("SELECT COUNT(*) AS n FROM categories WHERE list_id = ?", (list_id,)).fetchone())
+        if parent_id is not None:
+            parents = _category_parents(conn, list_id)
+            if parent_id not in parents:
+                raise ValueError("Escolha uma categoria desta lista.")
+            if _category_depth(parents, parent_id) + 1 > MAX_CATEGORY_DEPTH:
+                raise _too_deep()
+        position = _next_category_position(conn, list_id)
         conn.execute(
-            "INSERT INTO categories (id, list_id, name, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (category_id, list_id, name, current, now, now),
+            "INSERT INTO categories (id, list_id, parent_id, name, position, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (category_id, list_id, parent_id, name, position, now, now),
         )
     found = get_category(category_id)
     assert found is not None
     return found
 
 
-def rename_category(category_id: str, name: str) -> dict | None:
+_KEEP = object()
+
+
+def update_category(category_id: str, *, name: str | None = None, parent_id=_KEEP) -> dict | None:
+    """Rename and/or move a category. `parent_id=None` moves it to the root.
+
+    A moved category goes to the end of its new siblings and keeps its own
+    subcategories and items. Raises ValueError for a parent on another list,
+    a cycle, or a tree deeper than MAX_CATEGORY_DEPTH.
+    """
     now = utc_now()
     with connect() as conn:
-        cursor = conn.execute(
-            "UPDATE categories SET name = ?, updated_at = ? WHERE id = ?",
-            (name, now, category_id),
-        )
-        if cursor.rowcount == 0:
+        row = conn.execute("SELECT * FROM categories WHERE id = ?", (category_id,)).fetchone()
+        if row is None:
             return None
+        current = row_to_category(row)
+        if parent_id is not _KEEP and parent_id != current["parent_id"]:
+            parents = _category_parents(conn, current["list_id"])
+            if parent_id is not None:
+                if parent_id not in parents:
+                    raise ValueError("Escolha uma categoria desta lista.")
+                if parent_id == category_id or parent_id in _category_descendants(parents, category_id):
+                    raise ValueError("Uma categoria não pode ficar dentro dela mesma ou de uma subcategoria sua.")
+            new_depth = _category_depth(parents, parent_id) + 1
+            if new_depth + _category_height(parents, category_id) - 1 > MAX_CATEGORY_DEPTH:
+                raise _too_deep()
+            conn.execute(
+                "UPDATE categories SET parent_id = ?, position = ?, updated_at = ? WHERE id = ?",
+                (parent_id, _next_category_position(conn, current["list_id"]), now, category_id),
+            )
+        if name is not None:
+            conn.execute(
+                "UPDATE categories SET name = ?, updated_at = ? WHERE id = ?",
+                (name, now, category_id),
+            )
     return get_category(category_id)
 
 
 def delete_category(category_id: str) -> bool:
+    """Delete one category. Its subcategories move up to its parent; its own items lose their category."""
+    now = utc_now()
     with connect() as conn:
+        row = conn.execute("SELECT list_id, parent_id FROM categories WHERE id = ?", (category_id,)).fetchone()
+        if row is None:
+            return False
+        children = conn.execute(
+            "SELECT id FROM categories WHERE parent_id = ? ORDER BY position ASC, created_at ASC",
+            (category_id,),
+        ).fetchall()
+        position = _next_category_position(conn, row["list_id"])
+        for offset, child in enumerate(children):
+            conn.execute(
+                "UPDATE categories SET parent_id = ?, position = ?, updated_at = ? WHERE id = ?",
+                (row["parent_id"], position + offset, now, child["id"]),
+            )
         conn.execute("UPDATE items SET category_id = NULL WHERE category_id = ?", (category_id,))
         cursor = conn.execute("DELETE FROM categories WHERE id = ?", (category_id,))
         return cursor.rowcount > 0
 
 
-def reorder_categories(list_id: str, ids: list[str]) -> list[dict]:
+def reorder_categories(list_id: str, ids: list[str], parent_id=_KEEP) -> list[dict]:
+    """Reorder categories.
+
+    Without `parent_id` (older clients), `ids` must hold every category of the
+    list. With it (None for the root), `ids` must hold exactly the siblings
+    under that parent; they reuse their current positions in the new order, so
+    the rest of the list keeps its place.
+    """
     now = utc_now()
     with connect() as conn:
-        rows = conn.execute("SELECT id FROM categories WHERE list_id = ?", (list_id,)).fetchall()
-        existing = {row["id"] for row in rows}
-        if set(ids) != existing:
-            raise ValueError("A ordem precisa incluir todas as categorias da lista.")
-        for position, category_id in enumerate(ids):
+        if parent_id is _KEEP:
+            rows = conn.execute("SELECT id FROM categories WHERE list_id = ?", (list_id,)).fetchall()
+            if set(ids) != {row["id"] for row in rows} or len(ids) != len(rows):
+                raise ValueError("A ordem precisa incluir todas as categorias da lista.")
+            positions = list(range(len(ids)))
+        else:
+            if parent_id is None:
+                rows = conn.execute(
+                    "SELECT id, position FROM categories WHERE list_id = ? AND parent_id IS NULL",
+                    (list_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, position FROM categories WHERE list_id = ? AND parent_id = ?",
+                    (list_id, parent_id),
+                ).fetchall()
+            if set(ids) != {row["id"] for row in rows} or len(ids) != len(rows):
+                raise ValueError("A ordem precisa incluir todas as categorias do mesmo nível.")
+            positions = []
+            for value in sorted(int(row["position"]) for row in rows):
+                positions.append(max(value, positions[-1] + 1) if positions else value)
+        for position, category_id in zip(positions, ids):
             conn.execute(
                 "UPDATE categories SET position = ?, updated_at = ? WHERE id = ? AND list_id = ?",
                 (position, now, category_id, list_id),
