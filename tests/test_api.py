@@ -2216,3 +2216,33 @@ def test_price_email_failure_logs_the_account_not_the_address(monkeypatch, caplo
         _send_price_email("pessoa@example.com", "O preço caiu", "TV baixou 10.00.", user_id="user-123")
     assert "http=422" in caplog.text
     assert "pessoa@example.com" not in caplog.text
+
+
+def test_password_change_refuses_the_current_password_and_reads_the_account_once(client, monkeypatch):
+    from app import db
+
+    headers, _user = _auth(client, "senha-igual@example.com")
+    lookups = []
+    real_lookup = db.get_user_by_email
+
+    def counted(email):
+        lookups.append(email)
+        return real_lookup(email)
+
+    monkeypatch.setattr(db, "get_user_by_email", counted)
+    wrong = client.post(
+        "/api/me/password",
+        json={"current_password": "errada-demais", "new_password": "senha-nova-1"},
+        headers=headers,
+    )
+    assert wrong.status_code == 401
+    lookups.clear()
+    same = client.post(
+        "/api/me/password",
+        json={"current_password": "senha-forte", "new_password": "senha-forte"},
+        headers=headers,
+    )
+    assert same.status_code == 400
+    assert same.json()["detail"] == "Escolha uma senha diferente da atual."
+    assert lookups == ["senha-igual@example.com"]
+    assert client.get("/api/me", headers=headers).status_code == 200

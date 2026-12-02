@@ -1150,19 +1150,21 @@ def update_category(category_id: str, *, name: str | None = None, parent_id=_KEE
         if row is None:
             return None
         current = row_to_category(row)
-        if parent_id is not _KEEP and parent_id != current["parent_id"]:
+        # `_KEEP` means "do not move"; past this check the parent is an id or None (the root).
+        new_parent = None if parent_id is _KEEP or parent_id is None else str(parent_id)
+        if parent_id is not _KEEP and new_parent != current["parent_id"]:
             parents = _category_parents(conn, current["list_id"])
-            if parent_id is not None:
-                if parent_id not in parents:
+            if new_parent is not None:
+                if new_parent not in parents:
                     raise ValueError("Escolha uma categoria desta lista.")
-                if parent_id == category_id or parent_id in _category_descendants(parents, category_id):
+                if new_parent == category_id or new_parent in _category_descendants(parents, category_id):
                     raise ValueError("Uma categoria não pode ficar dentro dela mesma ou de uma subcategoria sua.")
-            new_depth = _category_depth(parents, parent_id) + 1
+            new_depth = _category_depth(parents, new_parent) + 1
             if new_depth + _category_height(parents, category_id) - 1 > MAX_CATEGORY_DEPTH:
                 raise _too_deep()
             conn.execute(
                 "UPDATE categories SET parent_id = ?, position = ?, updated_at = ? WHERE id = ?",
-                (parent_id, _next_category_position(conn, current["list_id"]), now, category_id),
+                (new_parent, _next_category_position(conn, current["list_id"]), now, category_id),
             )
         if name is not None:
             conn.execute(

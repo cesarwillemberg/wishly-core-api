@@ -381,8 +381,8 @@ def _present_item(
 
 
 def _present_items(items: list[dict], *, member: bool, user_id: str | None, claims: dict[str, str] | None = None, reveal_reservations: bool = True) -> list[dict]:
-    ids = [item.get("added_by") for item in items if item.get("added_by")]
-    ids.extend(item.get("purchased_by") for item in items if item.get("purchased_by"))
+    ids = [str(item["added_by"]) for item in items if item.get("added_by")]
+    ids.extend(str(item["purchased_by"]) for item in items if item.get("purchased_by"))
     profiles = db.profiles_for_users(ids)
     presented = []
     for item in items:
@@ -1208,11 +1208,13 @@ def _image_media(data: bytes) -> str | None:
     return None
 
 
-def _require_password(user: dict, password: str) -> None:
+def _require_password(user: dict, password: str) -> dict:
+    """The stored account, once `password` matches it. Callers reuse it instead of reading it again."""
     found = db.get_user_by_email(user["email"])
     password_hash = None if found is None else found.get("password_hash")
-    if password_hash is None or not verify_password(password, password_hash):
+    if found is None or password_hash is None or not verify_password(password, password_hash):
         raise HTTPException(401, "Senha atual incorreta.")
+    return found
 
 
 @app.get("/api/me")
@@ -1259,9 +1261,9 @@ def change_email(body: EmailChange, user: dict = Depends(current_user), _: None 
 
 @app.post("/api/me/password")
 def change_password(body: PasswordChange, user: dict = Depends(current_user), _: None = Depends(limit_account)):
-    _require_password(user, body.current_password or "")
+    account = _require_password(user, body.current_password or "")
     new_password = _clean_password(body.new_password)
-    if verify_password(new_password, db.get_user_by_email(user["email"])["password_hash"]):
+    if verify_password(new_password, account["password_hash"]):
         raise HTTPException(400, "Escolha uma senha diferente da atual.")
     stored = db.replace_password(user["id"], hash_password(new_password))
     if stored is None:
@@ -1475,7 +1477,7 @@ def accept_invite(code: str, request: Request, user: dict = Depends(current_user
     )
     if email_invite is None:
         raise HTTPException(404, "Esse convite não está mais disponível.")
-    if _clean_email(user.get("email")) != _clean_email(email_invite["email"]):
+    if _clean_email(user["email"]) != _clean_email(email_invite["email"]):
         raise HTTPException(403, "Este convite foi enviado para outro e-mail.")
     if not db.accept_email_invite(email_invite["id"], user["id"]):
         raise HTTPException(404, "Esse convite não está mais disponível.")
@@ -1856,7 +1858,7 @@ def patch_item(item_id: str, body: ItemUpdate, user: dict = Depends(current_user
     price = changes["price"] if "price" in changes else current["price"]
     # Saving the form with the price and photo still empty must not replace a scrape message.
     already_empty = current.get("price") is None and not (current.get("image_url") or "").strip()
-    still_empty = price is None and not (image or "")
+    still_empty = price is None and not image
     if content_changed and already_empty and still_empty:
         content_changed = False
     if content_changed and image and price is not None:
