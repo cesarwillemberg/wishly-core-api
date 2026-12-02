@@ -317,7 +317,7 @@ def test_rate_limit_blocks_repeated_login(client):
         auth_limiter.reset()
 
 
-def test_rate_limit_uses_forwarded_ip_only_with_secret(client, monkeypatch):
+def test_rate_limit_uses_forwarded_ip_only_with_secret(client, monkeypatch, caplog):
     from app.limit import auth_limiter
     monkeypatch.setenv("WISHLY_BFF_SECRET", "segredo-do-bff-123456")
     auth_limiter.limit = 1
@@ -329,12 +329,14 @@ def test_rate_limit_uses_forwarded_ip_only_with_secret(client, monkeypatch):
         other = client.post("/api/auth/login", json=payload, headers={**signed, "x-wishly-client-ip": "203.0.113.6"})
         again = client.post("/api/auth/login", json=payload, headers={**signed, "x-wishly-client-ip": "203.0.113.5"})
         assert (first.status_code, other.status_code, again.status_code) == (401, 401, 429)
+        assert any("source=bff ip=203.0.113.5" in m for m in caplog.messages)
         # Wrong secret or bad address: the header is ignored and everyone shares the proxy bucket.
         auth_limiter.reset()
         forged = {"x-wishly-proxy-secret": "errado-errado-errado", "x-wishly-client-ip": "198.51.100.1"}
         assert client.post("/api/auth/login", json=payload, headers=forged).status_code == 401
         forged["x-wishly-client-ip"] = "198.51.100.2"
         assert client.post("/api/auth/login", json=payload, headers=forged).status_code == 429
+        assert not any("198.51.100" in m for m in caplog.messages)
     finally:
         auth_limiter.limit = 10000
         auth_limiter.reset()
