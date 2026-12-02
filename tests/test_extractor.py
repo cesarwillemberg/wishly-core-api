@@ -385,6 +385,68 @@ def test_proxy_stays_off_until_configured(monkeypatch):
     assert fetch_via_proxy("https://www.kabum.com.br/produto/1") is None
 
 
+def test_scraperapi_options_are_whitelisted(monkeypatch):
+    monkeypatch.delenv("WISHLY_FETCH_PROXY_URL", raising=False)
+    monkeypatch.setenv("SCRAPER_API_KEY", "chave")
+    monkeypatch.setenv(
+        "SCRAPER_API_PARAMS",
+        "render=true&premium=true&api_key=roubada&url=http://evil.example&country_code=BR&device_type=tablet",
+    )
+    params = proxy_targets("https://www.kabum.com.br/produto/1")[0][1]
+    assert params["api_key"] == "chave"
+    assert params["url"] == "https://www.kabum.com.br/produto/1"
+    assert params["render"] == "true"
+    assert params["premium"] == "true"
+    assert params["country_code"] == "br"
+    assert "device_type" not in params
+    monkeypatch.setenv("SCRAPER_API_PARAMS", "premium=true&ultra_premium=true")
+    params = proxy_targets("https://www.kabum.com.br/produto/1")[0][1]
+    assert params["ultra_premium"] == "true"
+    assert "premium" not in params
+
+
+class _FakeProxyClient:
+    seen: dict = {}
+
+    def __init__(self, **kwargs):
+        _FakeProxyClient.seen["client"] = kwargs
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def get(self, endpoint, params=None):
+        class Response:
+            url = f"{endpoint}?api_key=SEGREDO-DA-CHAVE&url={params['url']}"
+            status_code = 200
+            headers = {"content-type": "text/html"}
+            content = (
+                b"<html><head><title>Kindle</title>"
+                b'<meta property="product:price:amount" content="899.00">'
+                b'</head><body><img class="ui-pdp-image" src="/img/kindle.jpg">' + b"x" * 900 + b"</body></html>"
+            )
+
+        return Response()
+
+
+def test_scraperapi_result_keeps_the_store_url_and_hides_the_key(monkeypatch):
+    monkeypatch.delenv("WISHLY_FETCH_PROXY_URL", raising=False)
+    monkeypatch.setenv("SCRAPER_API_KEY", "SEGREDO-DA-CHAVE")
+    monkeypatch.setattr("app.fetch.httpx.Client", _FakeProxyClient)
+    monkeypatch.setattr("app.fetch.ensure_public_url", lambda value: value)
+    url = "https://www.mercadolivre.com.br/kindle/p/MLB1"
+    fetched = fetch_via_proxy(url)
+    assert fetched is not None and fetched.via == "scraperapi"
+    assert fetched.final_url == url
+    assert _FakeProxyClient.seen["client"]["timeout"] >= 60
+    result = extract_html(fetched.html, url, final_url=fetched.final_url)
+    assert result.price == 899.0
+    assert "SEGREDO" not in (result.scrape_error or "")
+    assert result.image_url == "https://www.mercadolivre.com.br/img/kindle.jpg"
+
+
 def test_proxy_targets_worker_then_scraperapi(monkeypatch):
     monkeypatch.setenv("WISHLY_FETCH_PROXY_URL", "https://wishly.example.workers.dev")
     monkeypatch.setenv("WISHLY_PROXY_SECRET", "segredo")
