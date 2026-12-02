@@ -1735,6 +1735,59 @@ def test_list_reads_use_one_connection(client, monkeypatch):
     assert db.checkouts == 1
 
 
+def _track_open_connections(monkeypatch):
+    from app import db
+
+    real_checkout = db.checkout
+    state = {"open": 0}
+
+    def tracked():
+        conn = real_checkout()
+        state["open"] += 1
+        release = conn._release
+
+        def counted_release():
+            state["open"] -= 1
+            release()
+
+        conn._release = counted_release
+        return conn
+
+    monkeypatch.setattr(db, "checkout", tracked)
+    return state
+
+
+def test_store_image_download_holds_no_database_connection(client, monkeypatch):
+    monkeypatch.setattr("app.main.extract_product", lambda url: _ok(url))
+    headers, _user = _auth(client, "image-pool@example.com")
+    list_id = client.get("/api/lists", headers=headers).json()["lists"][0]["id"]
+    item = client.post(
+        f"/api/lists/{list_id}/items",
+        json={"name": "PS5", "url": "https://www.kabum.com.br/produto/953110"},
+        headers=headers,
+    ).json()
+    share = client.post(f"/api/lists/{list_id}/share", headers=headers).json()
+    open_connections = _track_open_connections(monkeypatch)
+    seen = []
+
+    def fake_fetch_image(url, referer=None, timeout=15.0):
+        seen.append(open_connections["open"])
+        return b"\xff\xd8\xff\xe0jpeg", "image/jpeg"
+
+    monkeypatch.setattr("app.main.fetch_image", fake_fetch_image)
+    monkeypatch.setattr("app.main._image_cache", __import__("collections").OrderedDict())
+    owned = client.get(f"/api/items/{item['id']}/image", headers=headers)
+    assert owned.status_code == 200
+    monkeypatch.setattr("app.main._image_cache", __import__("collections").OrderedDict())
+    shared = client.get(f"/api/share/{share['short_code']}/items/{item['id']}/image")
+    assert shared.status_code == 200
+    assert shared.content == b"\xff\xd8\xff\xe0jpeg"
+    assert seen == [0, 0]
+    assert open_connections["open"] == 0
+    stranger, _ = _auth(client, "image-stranger@example.com")
+    assert client.get(f"/api/items/{item['id']}/image", headers=stranger).status_code == 404
+
+
 def test_login_rehashes_an_old_password(client):
     from argon2 import PasswordHasher
 

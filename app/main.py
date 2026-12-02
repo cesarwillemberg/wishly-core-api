@@ -786,9 +786,15 @@ def _enable_info_logs() -> None:
         log.addHandler(handler)
 
 
+# Image routes download from the store, which can take 30 s. Holding the request
+# connection meanwhile let a list page full of images drain the Postgres pool, so
+# their few queries each check out and return a connection on their own.
+_STORE_IMAGE_PATH = re.compile(r"/api/(?:items/[^/]+|share/[^/]+/items/[^/]+)/image")
+
+
 def _needs_db(request: Request) -> bool:
     path = request.url.path
-    if path == "/api/health":
+    if path == "/api/health" or _STORE_IMAGE_PATH.fullmatch(path):
         return False
     return path.startswith("/api") or path.startswith("/s/") or path.startswith("/c/")
 
