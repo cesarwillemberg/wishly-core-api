@@ -54,8 +54,12 @@ export JWT_SECRET=dev-only-change-me-please
 
 ```bash
 pytest
+ruff check app tests
+ty check
 python scripts/live_report.py
 ```
+
+`ty check` type-checks only the files listed in `ty.toml` (today `app/fetch.py` and `app/extractor.py`). Add a file there once its functions are annotated.
 
 Accounts, lists, and items are created by Alembic. Startup runs `alembic upgrade head`, and if the database is already at head it stops after reading `alembic_version`. Set `WISHLY_MIGRATE=0` only after Render's pre-deploy command is `alembic upgrade head` (`render.yaml` sets that for a new Blueprint). If this database still has the old single `items` table, those rows move into **Minha lista** for the first account that signs up. A brand-new Postgres database starts empty. The free Render disk does not keep SQLite across restarts, so production must set `DATABASE_URL`.
 
