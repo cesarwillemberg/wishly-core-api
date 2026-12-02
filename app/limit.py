@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import hmac
 import ipaddress
+import logging
 import os
 import time
 from collections import defaultdict
 from threading import Lock
 
 from fastapi import HTTPException, Request
+
+logger = logging.getLogger("uvicorn.error")
 
 
 class RateLimiter:
@@ -72,25 +75,37 @@ def _trusted_client_ip(request: Request) -> str | None:
     except ValueError:
         return None
 def _client_key(request: Request, bucket: str) -> str:
-    host = _trusted_client_ip(request) or (request.client.host if request.client else "unknown")
-    return f"{bucket}:{host}"
+    return f"{bucket}:{_client_id(request)[0]}"
+
+
+def _client_id(request: Request) -> tuple[str, str]:
+    """Return (address, source). Source is `bff` for a verified forwarded IP, else `proxy`."""
+    forwarded = _trusted_client_ip(request)
+    if forwarded:
+        return forwarded, "bff"
+    return (request.client.host if request.client else "unknown"), "proxy"
+
+
+def _enforce(limiter: RateLimiter, request: Request, bucket: str, message: str) -> None:
+    if limiter.allow(_client_key(request, bucket)):
+        return
+    address, source = _client_id(request)
+    # Diagnostics for operators: `source=bff` proves the web secret matches on both sides.
+    logger.warning("rate limit hit bucket=%s source=%s ip=%s", bucket, source, address)
+    raise HTTPException(429, message)
 
 
 def limit_auth(request: Request) -> None:
-    if not auth_limiter.allow(_client_key(request, "auth")):
-        raise HTTPException(429, "Muitas tentativas de entrar. Espere um minuto e tente de novo.")
+    _enforce(auth_limiter, request, "auth", "Muitas tentativas de entrar. Espere um minuto e tente de novo.")
 
 
 def limit_account(request: Request) -> None:
-    if not account_limiter.allow(_client_key(request, "account")):
-        raise HTTPException(429, "Muitas alterações na conta. Espere um minuto e tente de novo.")
+    _enforce(account_limiter, request, "account", "Muitas alterações na conta. Espere um minuto e tente de novo.")
 
 
 def limit_scrape(request: Request) -> None:
-    if not scrape_limiter.allow(_client_key(request, "scrape")):
-        raise HTTPException(429, "Muitas leituras de loja seguidas. Espere um minuto e tente de novo.")
+    _enforce(scrape_limiter, request, "scrape", "Muitas leituras de loja seguidas. Espere um minuto e tente de novo.")
 
 
 def limit_invite(request: Request) -> None:
-    if not invite_limiter.allow(_client_key(request, "invite")):
-        raise HTTPException(429, "Muitos convites por e-mail. Espere um minuto e tente de novo.")
+    _enforce(invite_limiter, request, "invite", "Muitos convites por e-mail. Espere um minuto e tente de novo.")
