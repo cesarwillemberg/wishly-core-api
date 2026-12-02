@@ -56,24 +56,32 @@ account_limiter = RateLimiter(_limit_from_env("WISHLY_ACCOUNT_RATE", 10))
 invite_limiter = RateLimiter(_limit_from_env("WISHLY_INVITE_RATE", 5))
 
 
-def _trusted_client_ip(request: Request) -> str | None:
-    """Real visitor IP sent by the web BFF, accepted only with the shared secret.
+def _forwarded_client(request: Request) -> tuple[str | None, str]:
+    """Visitor IP sent by the web BFF, accepted only with the shared secret.
 
-    Behind Render every request arrives from the platform proxy, so equest.client.host is the
+    Behind Render every request arrives from the platform proxy, so `request.client.host` is the
     same for all visitors. The BFF (Vercel) knows the visitor's address and forwards it in
-    X-Wishly-Client-IP, signed by X-Wishly-Proxy-Secret. Without WISHLY_BFF_SECRET set, or with a
+    `X-Wishly-Client-IP`, signed by `X-Wishly-Proxy-Secret`. Without `WISHLY_BFF_SECRET` set, or with a
     wrong secret, the header is ignored so a direct caller cannot pick its own rate-limit bucket.
+    Returns (ip, reason); reason is `ok` or why the address was not trusted.
     """
     secret = (os.environ.get("WISHLY_BFF_SECRET") or "").strip()
     if len(secret) < 16:
-        return None
-    sent = request.headers.get("x-wishly-proxy-secret") or ""
+        return None, "api-secret-missing-or-short"
+    sent = request.headers.get("x-wishly-proxy-secret")
+    if not sent:
+        return None, "no-secret-header"
     if not hmac.compare_digest(sent.encode(), secret.encode()):
-        return None
+        return None, "secret-mismatch"
     try:
-        return str(ipaddress.ip_address((request.headers.get("x-wishly-client-ip") or "").strip()))
+        return str(ipaddress.ip_address((request.headers.get("x-wishly-client-ip") or "").strip())), "ok"
     except ValueError:
-        return None
+        return None, "bad-or-missing-ip"
+
+
+def _trusted_client_ip(request: Request) -> str | None:
+    return _forwarded_client(request)[0]
+
 def _client_key(request: Request, bucket: str) -> str:
     return f"{bucket}:{_client_id(request)[0]}"
 
@@ -91,7 +99,8 @@ def _enforce(limiter: RateLimiter, request: Request, bucket: str, message: str) 
         return
     address, source = _client_id(request)
     # Diagnostics for operators: `source=bff` proves the web secret matches on both sides.
-    logger.warning("rate limit hit bucket=%s source=%s ip=%s", bucket, source, address)
+    reason = _forwarded_client(request)[1]
+    logger.warning("rate limit hit bucket=%s source=%s ip=%s reason=%s", bucket, source, address, reason)
     raise HTTPException(429, message)
 
 

@@ -337,6 +337,7 @@ def test_rate_limit_uses_forwarded_ip_only_with_secret(client, monkeypatch, capl
         forged["x-wishly-client-ip"] = "198.51.100.2"
         assert client.post("/api/auth/login", json=payload, headers=forged).status_code == 429
         assert not any("198.51.100" in m for m in caplog.messages)
+        assert any("reason=secret-mismatch" in m for m in caplog.messages)
     finally:
         auth_limiter.limit = 10000
         auth_limiter.reset()
