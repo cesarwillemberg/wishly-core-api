@@ -1,5 +1,5 @@
 # Type checking with ty (https://docs.astral.sh/ty/). Run: ty check
-# Only the store fetching and parsing modules for now; add files here as they get annotated.
+# Covers the whole API package. Tests, Alembic revisions and scripts are not checked yet.
 
 [environment]
 # The version in the Dockerfile that runs on Render.
@@ -7,9 +7,13 @@ python-version = "3.12"
 
 [src]
 include = [
-  "app/fetch.py",
-  "app/extractor.py",
+  "app",
 ]
+
+[analysis]
+# psycopg is only installed where DATABASE_URL is used (Render). Python 3.15 has no wheel for
+# the pinned psycopg-binary, so local checks run without it.
+allowed-unresolved-imports = ["psycopg.**", "psycopg_pool.**"]
 
 [terminal]
 output-format = "concise"
