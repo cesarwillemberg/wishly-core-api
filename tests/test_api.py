@@ -1952,3 +1952,224 @@ def test_editing_an_item_does_not_look_up_an_unchanged_link(client, monkeypatch)
     )
     assert other_link.status_code == 400
     assert other_link.json()["detail"] == "Não encontramos esse endereço. Confira o link."
+
+
+# --- Scrape attempts and the per-store report ---
+
+
+def _attempts():
+    from app import db
+
+    with db.connect() as conn:
+        rows = conn.execute(
+            "SELECT item_id, domain, trigger, status, kind, via, proxy_used, price_found, image_found, duration_ms "
+            "FROM scrape_attempts ORDER BY created_at ASC"
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def test_scrape_attempts_are_recorded_for_create_refresh_cache_and_cron(client, monkeypatch):
+    calls = []
+
+    def fake(url, **kwargs):
+        calls.append(kwargs)
+        result = _ok(url)
+        result.kind, result.reason, result.via = "ok", "json-ld", "curl_cffi"
+        return result
+
+    monkeypatch.setattr("app.main.extract_product", fake)
+    monkeypatch.setattr("app.main.ensure_public_url", lambda url: url)
+    headers, _user = _auth(client, "tentativas@example.com")
+    list_id = client.get("/api/lists", headers=headers).json()["lists"][0]["id"]
+    url = "https://www.kabum.com.br/produto/953110/ps5"
+    first = client.post(f"/api/lists/{list_id}/items", json={"name": "PS5", "url": url}, headers=headers).json()
+    client.post(f"/api/lists/{list_id}/items", json={"name": "PS5 de novo", "url": url}, headers=headers)
+    assert client.post(f"/api/items/{first['id']}/refresh", headers=headers).status_code == 200
+
+    monkeypatch.setenv("WISHLY_CRON_SECRET", "cron-secret-for-tests")
+    monkeypatch.delenv("WISHLY_PROXY_ON_CRON", raising=False)
+    assert client.post("/api/cron/check-prices", headers={"x-cron-secret": "cron-secret-for-tests"}).status_code == 200
+    assert all(call == {"allow_proxy": False} for call in calls[-2:])
+    monkeypatch.setenv("WISHLY_PROXY_ON_CRON", "1")
+    assert client.post("/api/cron/check-prices", headers={"x-cron-secret": "cron-secret-for-tests"}).status_code == 200
+    assert calls[-1] == {"allow_proxy": True}
+
+    rows = _attempts()
+    assert [row["trigger"] for row in rows[:3]] == ["create", "create", "refresh"]
+    assert {row["trigger"] for row in rows[3:]} == {"cron"}
+    assert len(rows) == 7
+    assert rows[0]["via"] == "curl_cffi"
+    assert rows[1]["via"] == "cache"
+    assert rows[0]["item_id"] == first["id"]
+    assert {row["domain"] for row in rows} == {"kabum.com.br"}
+    assert all(row["status"] == "ok" and row["kind"] == "ok" and row["price_found"] == 1 for row in rows)
+    assert all(row["duration_ms"] is not None and row["duration_ms"] >= 0 for row in rows)
+
+
+def test_a_broken_attempt_log_never_stops_the_item_from_saving(client, monkeypatch):
+    from app import db
+
+    def broken(**kwargs):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr("app.main.extract_product", lambda url: _ok(url))
+    monkeypatch.setattr("app.main.ensure_public_url", lambda url: url)
+    monkeypatch.setattr(db, "record_scrape_attempt", broken)
+    headers, _user = _auth(client, "log-quebrado@example.com")
+    list_id = client.get("/api/lists", headers=headers).json()["lists"][0]["id"]
+    created = client.post(
+        f"/api/lists/{list_id}/items",
+        json={"name": "PS5", "url": "https://www.kabum.com.br/produto/953110/ps5"},
+        headers=headers,
+    )
+    assert created.status_code == 201
+    saved = _saved(client, headers, list_id, created.json()["id"])
+    assert saved["status"] == "ok"
+    assert saved["price"] == 6196.39
+
+
+def test_a_crashing_scrape_is_recorded_as_an_exception(client, monkeypatch):
+    def crash(url):
+        raise RuntimeError("parser exploded")
+
+    monkeypatch.setattr("app.main.extract_product", crash)
+    monkeypatch.setattr("app.main.ensure_public_url", lambda url: url)
+    headers, _user = _auth(client, "quebrou@example.com")
+    list_id = client.get("/api/lists", headers=headers).json()["lists"][0]["id"]
+    created = client.post(
+        f"/api/lists/{list_id}/items",
+        json={"name": "Copo", "url": "https://loja.example.com/p/copo"},
+        headers=headers,
+    )
+    assert created.status_code == 201
+    rows = _attempts()
+    assert len(rows) == 1
+    assert rows[0]["domain"] == "loja.example.com"
+    assert rows[0]["status"] == "failed"
+    assert rows[0]["kind"] == "exception"
+
+
+def test_item_link_with_an_odd_port_is_refused(client):
+    headers, _user = _auth(client, "porta@example.com")
+    list_id = client.get("/api/lists", headers=headers).json()["lists"][0]["id"]
+    refused = client.post(
+        f"/api/lists/{list_id}/items",
+        json={"name": "Painel", "url": "http://loja.example.com:8080/painel"},
+        headers=headers,
+    )
+    assert refused.status_code == 400
+    assert "porta" in refused.json()["detail"]
+
+
+def test_scrape_report_needs_the_debug_token_and_groups_by_store(client, monkeypatch):
+    from datetime import timedelta
+
+    from app import db
+
+    monkeypatch.delenv("WISHLY_DEBUG_FETCH", raising=False)
+    monkeypatch.delenv("WISHLY_DEBUG_TOKEN", raising=False)
+    assert client.get("/api/debug/scrape-report").status_code == 404
+    monkeypatch.setenv("WISHLY_DEBUG_TOKEN", "token-de-debug-longo")
+    assert client.get("/api/debug/scrape-report").status_code == 404
+    assert client.get("/api/debug/scrape-report", headers={"x-wishly-debug": "errado"}).status_code == 404
+
+    now = datetime.now(timezone.utc)
+    db.record_scrape_attempt(domain="kabum.com.br", trigger="create", status="ok", kind="ok", via="kabum-api", price_found=True, image_found=True, duration_ms=100, now=now - timedelta(days=120))
+    db.record_scrape_attempt(domain="kabum.com.br", trigger="create", status="ok", kind="ok", via="kabum-api", price_found=True, image_found=True, duration_ms=200)
+    db.record_scrape_attempt(domain="kabum.com.br", trigger="refresh", status="failed", kind="blocked", via="curl_cffi", proxy_used=True, duration_ms=400)
+    db.record_scrape_attempt(domain="magazineluiza.com.br", trigger="create", status="ok", kind="ok", via="scraperapi", proxy_used=True, price_found=True, duration_ms=9000)
+    db.record_scrape_attempt(domain="magazineluiza.com.br", trigger="cron", status="failed", kind="blocked", via="httpx", duration_ms=1000)
+    db.record_scrape_attempt(domain="magazineluiza.com.br", trigger="create", status="partial", kind="parse", via="httpx", image_found=True, duration_ms=2000)
+    db.record_scrape_attempt(domain="pichau.com.br", trigger="create", status="failed", kind="not_found", via="curl_cffi", duration_ms=50, now=now - timedelta(days=40))
+
+    good = {"x-wishly-debug": "token-de-debug-longo"}
+    assert client.get("/api/debug/scrape-report", params={"days": 0}, headers=good).status_code == 400
+    assert client.get("/api/debug/scrape-report", params={"days": "abc"}, headers=good).status_code == 400
+    report = client.get("/api/debug/scrape-report", headers=good)
+    assert report.status_code == 200
+    body = report.json()
+    assert body["days"] == 30
+    # The 120-day-old row was pruned when the next one was stored; the 40-day-old one is outside the window.
+    assert body["total"] == 5
+    stores = {entry["domain"]: entry for entry in body["domains"]}
+    assert [entry["domain"] for entry in body["domains"]] == ["magazineluiza.com.br", "kabum.com.br"]
+    assert stores["kabum.com.br"] == {
+        "domain": "kabum.com.br",
+        "total": 2,
+        "ok": 1,
+        "partial": 0,
+        "failed": 1,
+        "kinds": {"ok": 1, "blocked": 1},
+        "price_found": 1,
+        "image_found": 1,
+        "proxy_used": 1,
+        "proxy_success": 0,
+        "avg_duration_ms": 300,
+    }
+    assert stores["magazineluiza.com.br"]["proxy_used"] == 1
+    assert stores["magazineluiza.com.br"]["proxy_success"] == 1
+    assert stores["magazineluiza.com.br"]["kinds"] == {"ok": 1, "blocked": 1, "parse": 1}
+    wide = client.get("/api/debug/scrape-report", params={"days": 60}, headers=good).json()
+    assert wide["total"] == 6
+    with db.connect() as conn:
+        assert db._count(conn.execute("SELECT COUNT(*) AS n FROM scrape_attempts").fetchone()) == 6
+
+
+def test_debug_fetch_accepts_the_token_and_records_the_attempt(client, monkeypatch):
+    monkeypatch.delenv("WISHLY_DEBUG_FETCH", raising=False)
+    monkeypatch.setenv("WISHLY_DEBUG_TOKEN", "token-de-debug-longo")
+    monkeypatch.setattr("app.main.ensure_public_url", lambda url: url)
+    monkeypatch.setattr("app.main.extract_product", lambda url: _ok(url))
+    url = "https://www.kabum.com.br/produto/953110/ps5"
+    assert client.get("/api/debug/fetch", params={"url": url}, headers={"x-wishly-debug": "token-errado"}).status_code == 404
+    opened = client.get("/api/debug/fetch", params={"url": url}, headers={"x-wishly-debug": "token-de-debug-longo"})
+    assert opened.status_code == 200
+    assert opened.json()["price"] == 6196.39
+    rows = _attempts()
+    assert [(row["trigger"], row["domain"], row["item_id"]) for row in rows] == [("debug", "kabum.com.br", None)]
+
+
+def test_scrape_report_route_is_not_in_openapi():
+    from app.main import app
+
+    assert "/api/debug/scrape-report" not in app.openapi()["paths"]
+
+
+def test_scrape_attempts_migration_upgrades_and_downgrades(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("WISHLY_DB", raising=False)
+    path = tmp_path / "migrations.db"
+    monkeypatch.setenv("QUERO_DB", str(path))
+    root = Path(__file__).resolve().parents[1]
+    cfg = Config(str(root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(root / "alembic"))
+    command.upgrade(cfg, "head")
+
+    def state():
+        conn = sqlite3.connect(path)
+        try:
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+            version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
+            columns = [row[1] for row in conn.execute("PRAGMA table_info(scrape_attempts)")]
+        finally:
+            conn.close()
+        return tables, indexes, version, columns
+
+    tables, indexes, version, columns = state()
+    assert "scrape_attempts" in tables
+    assert {"ix_scrape_attempts_domain", "ix_scrape_attempts_created"} <= indexes
+    assert version == "012_scrape_attempts"
+    assert "url" not in columns
+    assert {"domain", "trigger", "status", "kind", "proxy_used", "duration_ms", "created_at"} <= set(columns)
+    command.downgrade(cfg, "-1")
+    tables, indexes, version, _ = state()
+    assert "scrape_attempts" not in tables
+    assert version == "011_subcategories"
+    command.upgrade(cfg, "head")
+    assert state()[2] == "012_scrape_attempts"

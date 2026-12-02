@@ -46,5 +46,16 @@ services:
       # Same value as WISHLY_BFF_SECRET on the web site (Vercel). Lets rate limits see the real visitor IP.
       - key: WISHLY_BFF_SECRET
         sync: false
+      # Optional ScraperAPI key. Used only after a direct read is blocked or rate limited.
+      # Tuning, all optional: SCRAPER_API_PARAMS (e.g. premium=true), SCRAPER_API_MAX_COST
+      # (credits per request; default 10, or what SCRAPER_API_PARAMS needs; 0 sends no limit),
+      # SCRAPER_API_TIMEOUT (seconds, default 65), WISHLY_PROXY_ON_CRON=1 (let the daily
+      # price check use the proxy; off by default because each call costs credits).
+      - key: SCRAPER_API_KEY
+        sync: false
+      # Opens /api/debug/fetch and /api/debug/scrape-report for the x-wishly-debug header.
+      # WISHLY_SCRAPE_ATTEMPT_DAYS (default 90) sets how long the report keeps rows.
+      - key: WISHLY_DEBUG_TOKEN
+        sync: false
       - key: PYTHONUNBUFFERED
         value: "1"

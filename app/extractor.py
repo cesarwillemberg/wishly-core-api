@@ -20,12 +20,25 @@ from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
-from app.fetch import FetchResult, fetch_html
+from app.fetch import TIMEOUT_ERROR, FetchResult, fetch_html, host_matches
 
 logger = logging.getLogger("wishly.extract")
 
 BLOCKED_MESSAGE = "Essa loja bloqueia a busca automática; edite o preço manualmente"
 PARSE_MESSAGE = "Não consegui ler o preço; edite manualmente"
+NOT_FOUND_MESSAGE = "Essa página não existe mais na loja. Confira o link."
+RATE_LIMITED_MESSAGE = "A loja limitou as consultas agora. Toque em Tentar de novo mais tarde."
+TIMEOUT_MESSAGE = "A loja demorou para responder. Toque em Tentar de novo."
+# Failures with their own message. The clients pick the retry button from the message text,
+# so the ones worth retrying say "Tentar de novo".
+_KIND_MESSAGES = {
+    "blocked": BLOCKED_MESSAGE,
+    "not_found": NOT_FOUND_MESSAGE,
+    "rate_limited": RATE_LIMITED_MESSAGE,
+    "timeout": TIMEOUT_MESSAGE,
+}
+# A store that refuses the server's address may still answer through the optional proxy.
+PROXY_KINDS = frozenset({"blocked", "rate_limited"})
 PENDING_NAME = "Buscando nome…"
 _KABUM_ID = re.compile(r"/produto/(\d+)")
 _STORE_SUFFIX = re.compile(
@@ -50,6 +63,12 @@ class Extracted:
     final_url: str | None = None
     via: str | None = None
     scrape_error: str | None = None
+    # Internal only, never sent to clients: the failure class from _classify
+    # (ok, parse, blocked, not_found, rate_limited, timeout, network), its reason,
+    # and whether the optional proxy was asked.
+    kind: str | None = None
+    reason: str | None = None
+    proxy_used: bool = False
 
 
 @dataclass
@@ -97,9 +116,12 @@ class _Draft:
             self.title_source = source
 
 
-def extract_product(url: str) -> Extracted:
+def extract_product(url: str, *, allow_proxy: bool = True) -> Extracted:
+    """Read one product link. `allow_proxy=False` skips the paid proxy, as the daily price check does by default."""
     api_product, api_note = fetch_kabum_product(url)
     if api_product is not None and api_product.price is not None:
+        api_product.kind = api_product.kind or "ok"
+        api_product.reason = api_product.reason or "kabum-api"
         logger.info("scrape %s", api_product.scrape_error)
         return api_product
     fetched = fetch_html(url)
@@ -108,26 +130,29 @@ def extract_product(url: str) -> Extracted:
         result = api_product
     elif api_note and result.price is None:
         result.scrape_error = f"{result.scrape_error}; {api_note}"[:240]
-    if (result.scrape_error or "").startswith("blocked"):
+    if allow_proxy and result.price is None and result.kind in PROXY_KINDS:
         from app.fetch import fetch_via_proxy
 
         proxied = fetch_via_proxy(url)
+        if proxied is not None:
+            result.proxy_used = True
         if proxied is not None and proxied.html:
             parsed = _from_fetch(proxied)
+            parsed.proxy_used = True
             parsed.scrape_error = f"{parsed.scrape_error}; via-proxy"[:240]
-            if parsed.price is not None or not (parsed.scrape_error or "").startswith("blocked"):
+            if parsed.price is not None or parsed.kind not in PROXY_KINDS:
                 result = parsed
             else:
                 result.scrape_error = f"{result.scrape_error}; proxy-still-blocked"[:240]
     logger.info(
-        "scrape url=%s http=%s via=%s final=%s len=%s price=%s image=%s err=%s",
+        "scrape url=%s http=%s via=%s final=%s price=%s image=%s err=%s message=%s",
         url,
         result.http_status,
         result.via,
         result.final_url,
-        result.scrape_error,
         result.price,
         bool(result.image_url),
+        result.scrape_error,
         result.message,
     )
     return result
@@ -142,7 +167,7 @@ def _from_fetch(fetched: FetchResult) -> Extracted:
     final_url = fetched.final_url or fetched.url
     if not fetched.html:
         kind, reason = _classify(None, fetched)
-        message = BLOCKED_MESSAGE if kind == "blocked" else PARSE_MESSAGE
+        message = _KIND_MESSAGES.get(kind, PARSE_MESSAGE)
         return Extracted(
             status="failed",
             message=message,
@@ -150,6 +175,8 @@ def _from_fetch(fetched: FetchResult) -> Extracted:
             final_url=final_url,
             via=fetched.via,
             scrape_error=_scrape_note(kind, reason, fetched),
+            kind=kind,
+            reason=reason,
         )
     draft = _Draft(base=final_url)
     soup = BeautifulSoup(fetched.html, "lxml")
@@ -260,8 +287,7 @@ def clean_product_title(value: str) -> str:
 
 
 def kabum_product_id(url: str) -> str | None:
-    host = (urlparse(url).hostname or "").lower()
-    if "kabum." not in host:
+    if not host_matches(urlparse(url).hostname, "kabum.com.br"):
         return None
     match = _KABUM_ID.search(urlparse(url).path)
     return match.group(1) if match else None
@@ -451,14 +477,27 @@ def _visible_text(soup: BeautifulSoup) -> str:
 _CHALLENGE_MARKUP = (
     ('class="micro-landing-container"', "mercadolivre-challenge"),
     ('id="sec-if-cpt-container"', "akamai-challenge"),
+    ("sec-if-cpt", "akamai-challenge"),
+    ("/_sec/cp_challenge", "akamai-challenge"),
+    ("/akamai-bot/", "akamai-bot"),
+    # Cloudflare's interstitial. Its "/cdn-cgi/challenge-platform/scripts/jsd/" probe also
+    # runs on normal pages, so only the challenge options object counts.
+    ("window._cf_chl_opt", "cloudflare-challenge"),
+    ("/cdn-cgi/challenge-platform/h/", "cloudflare-challenge"),
 )
 
 
 def _classify(soup: BeautifulSoup | None, fetched: FetchResult) -> tuple[str, str]:
     final = (fetched.final_url or fetched.url or "").lower()
-    if fetched.status in {401, 403, 429, 503}:
+    if fetched.status in {404, 410}:
+        return "not_found", f"http-{fetched.status}"
+    if fetched.status == 429:
+        return "rate_limited", "http-429"
+    if fetched.status in {401, 403, 503}:
         return "blocked", f"http-{fetched.status}"
     if not fetched.html:
+        if fetched.error == TIMEOUT_ERROR:
+            return "timeout", "timeout"
         return "network", fetched.error or "empty"
     if any(token in final for token in ("account-verification", "validatecaptcha", "captcha", "/gz/")):
         return "blocked", "challenge-url"
@@ -469,6 +508,9 @@ def _classify(soup: BeautifulSoup | None, fetched: FetchResult) -> tuple[str, st
     for token, reason in _CHALLENGE_MARKUP:
         if token in raw:
             return "blocked", reason
+    title = " ".join(soup.title.get_text(" ", strip=True).split()).lower() if soup is not None and soup.title else ""
+    if title.startswith("just a moment"):
+        return "blocked", "just a moment"
     visible = _visible_text(soup) if soup is not None else ""
     for token in (
         "access denied",
@@ -507,6 +549,12 @@ def _finish(draft: _Draft, fetched: FetchResult, soup: BeautifulSoup) -> Extract
         status = "failed"
         draft.image = None
         draft.image_source = None
+    elif draft.price is None and kind in _KIND_MESSAGES:
+        # A missing page, a rate limit or a timeout: whatever image it has is not the product.
+        message = _KIND_MESSAGES[kind]
+        status = "failed"
+        draft.image = None
+        draft.image_source = None
     elif draft.price is None:
         message = PARSE_MESSAGE
         status = "partial" if draft.image else "failed"
@@ -534,6 +582,8 @@ def _finish(draft: _Draft, fetched: FetchResult, soup: BeautifulSoup) -> Extract
         final_url=fetched.final_url,
         via=fetched.via,
         scrape_error=_scrape_note(kind, reason, fetched),
+        kind=kind,
+        reason=reason,
     )
 
 

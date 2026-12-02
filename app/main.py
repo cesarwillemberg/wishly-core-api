@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
 from typing import Annotated, Literal
+from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -28,7 +29,17 @@ from starlette.requests import Request
 
 from app import db
 from app.auth import current_user, hash_password, issue_token, jwt_secret, password_needs_rehash, verify_password
-from app.extractor import PENDING_NAME, Extracted, extract_product, fallback_product_name, is_block_title, store_name
+from app.extractor import (
+    NOT_FOUND_MESSAGE,
+    PENDING_NAME,
+    RATE_LIMITED_MESSAGE,
+    TIMEOUT_MESSAGE,
+    Extracted,
+    extract_product,
+    fallback_product_name,
+    is_block_title,
+    store_name,
+)
 from app.fetch import ensure_public_url, fetch_image
 from app.limit import limit_account, limit_auth, limit_invite, limit_scrape
 from app.share_codes import new_short_code
@@ -540,19 +551,74 @@ def _fields_from_extraction(extracted: Extracted, url: str) -> dict:
 
 
 def _cached_extract(url: str) -> Extracted:
+    return _cached_extract_hit(url)[0]
+
+
+def _cached_extract_hit(url: str) -> tuple[Extracted, bool]:
+    """The extraction and whether it came from the in-memory cache."""
     now = time.monotonic()
     with _scrape_lock:
         hit = _scrape_cache.get(url)
         if hit is not None and now - hit[0] < _SCRAPE_TTL:
             _scrape_cache.move_to_end(url)
-            return hit[1]
+            return hit[1], True
     extracted = extract_product(url)
     with _scrape_lock:
         _scrape_cache[url] = (time.monotonic(), extracted)
         _scrape_cache.move_to_end(url)
         while len(_scrape_cache) > _SCRAPE_MAX:
             _scrape_cache.popitem(last=False)
-    return extracted
+    return extracted, False
+
+
+def _attempt_domain(url: str) -> str:
+    host = (urlparse(url).hostname or "").strip().rstrip(".").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host or "desconhecido"
+
+
+def _record_attempt(
+    url: str,
+    trigger: str,
+    extracted: Extracted | None,
+    started: float,
+    *,
+    item_id: str | None = None,
+    cached: bool = False,
+    failure: str | None = None,
+) -> None:
+    """Store one page read for the per-store report. It never stops the scrape from saving."""
+    try:
+        duration = int((time.monotonic() - started) * 1000)
+        if extracted is None:
+            db.record_scrape_attempt(
+                domain=_attempt_domain(url),
+                trigger=trigger,
+                item_id=item_id,
+                status="failed",
+                kind="exception",
+                reason=failure,
+                duration_ms=duration,
+            )
+            return
+        kind = extracted.kind or ("ok" if extracted.price is not None else None)
+        db.record_scrape_attempt(
+            domain=_attempt_domain(url),
+            trigger=trigger,
+            item_id=item_id,
+            status=extracted.status,
+            kind=kind,
+            reason=extracted.reason,
+            via="cache" if cached else extracted.via,
+            http_status=extracted.http_status,
+            proxy_used=bool(extracted.proxy_used) and not cached,
+            price_found=extracted.price is not None,
+            image_found=bool(extracted.image_url),
+            duration_ms=duration,
+        )
+    except Exception:
+        logger.exception("could not record the scrape attempt for %s", _attempt_domain(url))
 
 
 def _replace_changes(extracted: Extracted, url: str, *, update_name: bool) -> dict:
@@ -573,6 +639,12 @@ def _replace_changes(extracted: Extracted, url: str, *, update_name: bool) -> di
 
 
 def _kept_refresh_message(extracted: Extracted) -> str:
+    if extracted.kind == "not_found":
+        return NOT_FOUND_MESSAGE
+    if extracted.kind == "rate_limited":
+        return RATE_LIMITED_MESSAGE
+    if extracted.kind == "timeout":
+        return TIMEOUT_MESSAGE
     note = f"{extracted.message or ''} {extracted.scrape_error or ''}".lower()
     if "bloque" in note or (extracted.scrape_error or "").startswith("blocked"):
         return "A loja bloqueou a busca automática. Edite o preço ou toque em Tentar de novo."
@@ -610,8 +682,15 @@ def _refresh_changes(extracted: Extracted, url: str, previous: dict) -> dict:
 
 def _apply_scrape(item_id: str, url: str, previous: dict | None, *, use_cache: bool, replace: bool = False, update_name: bool = False) -> None:
     token = db.detach_request()
+    trigger = "create" if replace or previous is None else "refresh"
+    started = time.monotonic()
+    extracted: Extracted | None = None
     try:
-        extracted = _cached_extract(url) if use_cache else extract_product(url)
+        if use_cache:
+            extracted, cached = _cached_extract_hit(url)
+        else:
+            extracted, cached = extract_product(url), False
+        _record_attempt(url, trigger, extracted, started, item_id=item_id, cached=cached)
         if replace or previous is None:
             changes = _replace_changes(extracted, url, update_name=update_name) if replace else _fields_from_extraction(extracted, url)
             if not replace:
@@ -628,8 +707,10 @@ def _apply_scrape(item_id: str, url: str, previous: dict | None, *, use_cache: b
         saved = db.update_item(item_id, changes)
         if saved and saved.get("price") is not None and ("price" in changes):
             _note_price_change(saved)
-    except Exception:
+    except Exception as exc:
         logger.exception("scrape failed for item %s", item_id)
+        if extracted is None:
+            _record_attempt(url, trigger, None, started, item_id=item_id, failure=type(exc).__name__)
         failed = {
             "status": "failed",
             "message": "Não consegui ler o preço; edite manualmente",
@@ -858,14 +939,28 @@ async def value_error_handler(_request: Request, exc: ValueError):
     return JSONResponse(status_code=400, content={"detail": str(exc)})
 
 
-@app.get("/api/debug/fetch")
-def debug_fetch(url: str, x_wishly_debug: str | None = Header(default=None)):
+def _require_debug(header: str | None) -> None:
+    """Debug routes answer only with WISHLY_DEBUG_FETCH=1 or the WISHLY_DEBUG_TOKEN header; otherwise 404."""
     enabled = (os.environ.get("WISHLY_DEBUG_FETCH") or "").strip() == "1"
     secret = (os.environ.get("WISHLY_DEBUG_TOKEN") or "").strip()
-    if not enabled and not (secret and x_wishly_debug == secret):
-        raise HTTPException(404, "Não encontrado.")
+    if enabled:
+        return
+    if secret and header and hmac.compare_digest(header.encode(), secret.encode()):
+        return
+    raise HTTPException(404, "Não encontrado.")
+
+
+def _proxy_on_cron() -> bool:
+    return (os.environ.get("WISHLY_PROXY_ON_CRON") or "").strip() == "1"
+
+
+@app.get("/api/debug/fetch")
+def debug_fetch(url: str, x_wishly_debug: str | None = Header(default=None)):
+    _require_debug(x_wishly_debug)
     ensure_public_url(url)
+    started = time.monotonic()
     result = extract_product(url)
+    _record_attempt(url, "debug", result, started)
     return {
         "status": result.status,
         "http_status": result.http_status,
@@ -877,7 +972,22 @@ def debug_fetch(url: str, x_wishly_debug: str | None = Header(default=None)):
         "title": result.title,
         "message": result.message,
         "scrape_error": result.scrape_error,
+        "kind": result.kind,
+        "proxy_used": result.proxy_used,
     }
+
+
+@app.get("/api/debug/scrape-report", include_in_schema=False)
+def scrape_report(days: str = "30", x_wishly_debug: str | None = Header(default=None)):
+    # `days` is checked after the token so the route stays a plain 404 for anyone else.
+    _require_debug(x_wishly_debug)
+    try:
+        window = int(days)
+    except ValueError:
+        window = 0
+    if not 1 <= window <= 365:
+        raise HTTPException(400, "Informe days entre 1 e 365.")
+    return db.scrape_report(window)
 
 
 @app.post("/api/cron/check-prices")
@@ -888,8 +998,18 @@ def check_prices(x_cron_secret: str | None = Header(default=None), limit: int = 
     if not x_cron_secret or not hmac.compare_digest(x_cron_secret, secret):
         raise HTTPException(401, "Segredo inválido.")
     checked = 0
+    # The proxy is paid per request, so the daily check skips it unless WISHLY_PROXY_ON_CRON=1.
+    allow_proxy = _proxy_on_cron()
     for item in db.items_due_for_price_check(max(1, min(limit, 25))):
-        extracted = extract_product(item["url"])
+        started = time.monotonic()
+        try:
+            extracted = extract_product(item["url"], allow_proxy=allow_proxy)
+        except Exception as exc:
+            logger.exception("price check failed for item %s", item["id"])
+            _record_attempt(item["url"], "cron", None, started, item_id=item["id"], failure=type(exc).__name__)
+            time.sleep(0.15)
+            continue
+        _record_attempt(item["url"], "cron", extracted, started, item_id=item["id"])
         if extracted.price is None:
             time.sleep(0.15)
             continue

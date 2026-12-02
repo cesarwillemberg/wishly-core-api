@@ -44,7 +44,13 @@ export JWT_SECRET=dev-only-change-me-please
 | `WISHLY_SCRAPE_INLINE` | unset | `1` runs the product fetch in the request. Tests set this. Production fills the photo and price in a background thread |
 | `WISHLY_FETCH_PROXY_URL` | unset | Optional. A Cloudflare Worker that accepts `?url=`. Used only after a direct fetch is blocked. See `proxy-worker/README.md` |
 | `WISHLY_PROXY_SECRET` | unset | Sent as the `WISHLY_PROXY_SECRET` header when the Worker URL is set |
-| `SCRAPER_API_KEY` | unset | Optional ScraperAPI key, also used only after a direct fetch is blocked |
+| `SCRAPER_API_KEY` | unset | Optional ScraperAPI key, also used only after a direct fetch is blocked or rate limited. The key never reaches `scrape_error`, `final_url`, or the logs |
+| `SCRAPER_API_PARAMS` | unset | Extra ScraperAPI flags, e.g. `premium=true&render=true`. Only `premium`, `ultra_premium`, `render`, `country_code`, and `device_type` are accepted |
+| `SCRAPER_API_MAX_COST` | `10` | Credits one ScraperAPI request may cost before it is refused. Without the variable the default follows `SCRAPER_API_PARAMS` (25 for premium with render, 30 ultra premium, 75 ultra premium with render). `0` sends no limit |
+| `SCRAPER_API_TIMEOUT` | `65` | Seconds to wait for ScraperAPI (5 to 120). The Worker always gets 20 |
+| `WISHLY_PROXY_ON_CRON` | unset | `1` lets the daily price check use the proxy. Off by default because each call costs credits |
+| `WISHLY_DEBUG_TOKEN` | unset | Opens `/api/debug/fetch` and `/api/debug/scrape-report` for the `x-wishly-debug` header. Without it both answer 404 |
+| `WISHLY_SCRAPE_ATTEMPT_DAYS` | `90` | Days the per-store report keeps page reads |
 
 ```bash
 pytest
@@ -67,6 +73,7 @@ Postgres uses a small `psycopg_pool` (1–6 connections, TCP keepalives, a check
 - `GET /api/share/{token}` — public read-only list. `POST/DELETE …/items/{id}/reservation` marks “Já comprei”
 - `GET/POST /api/lists/{id}/items`, plus `PATCH /api/items/{id}` (`purchased` marks it bought), refresh, delete, and the image proxy. A new item and a refresh answer immediately with `"status": "pending"`; the photo and price arrive on a later read. `totals` is what is still to buy. `purchased_totals` is what is already bought. Viewers and the public link can see that flag and cannot change it.
 - `GET /api/health` and `GET /api/health?db=1` (`db_ms` is the checkout plus `SELECT 1`)
+- `GET /api/debug/scrape-report?days=30` (1 to 365), only with `WISHLY_DEBUG_TOKEN` in the `x-wishly-debug` header: page reads per store domain with ok, partial, and failed counts, each failure class (`blocked`, `not_found`, `rate_limited`, `timeout`, `network`, `parse`, `exception`), proxy use, proxy successes, and the average duration. It keeps only the domain of each link, not the link. Not listed in OpenAPI
 
 Prices are numbers. `BRL` is formatted by the app as `R$ 1.299,90`. Other ISO currencies are left as returned by the page. The item is saved even when the store page cannot be read. A failed refresh keeps the previous photo and price. Changing the product link does not: the store name is taken from the new domain and the old photo and price are replaced by a new read. A store that answers with a block page is saved with no price and the message “Essa loja bloqueia a busca automática; edite o preço manualmente”.
 
@@ -138,6 +145,7 @@ Do not change the region. Neon can stay in `sa-east-1`. If `DATABASE_URL` alread
 ## Limitations
 
 - No headless browser. Pages that only paint the price with JavaScript, or that answer with a bot wall, come back without a price.
+- Store links must use port 80 or 443 and carry no `user:password@`. Redirects are followed one hop at a time (at most 5) and every hop must resolve to public addresses. curl_cffi connects only to the addresses that were checked; httpx checks the address it connected to before reading the body. Pages are cut at 6 MB and images at 5 MB.
 - Magazine Luiza and Mercado Livre block this network. Amazon’s featured price can be the Pix price rather than the card price when the page has no JSON-LD.
 - One SQLite file. Fine for a single personal list, not for many users.
 - The image proxy caches a few images in memory and only fetches URLs already stored on an item.
