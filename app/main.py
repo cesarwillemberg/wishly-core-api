@@ -1375,15 +1375,46 @@ def user_avatar(user_id: str, request: Request) -> Response:
 
 
 @app.get("/api/notifications")
-def get_notifications(user: User = Depends(current_user)) -> JsonObject:
-    rows = db.notifications_for(user["id"])
-    return {"notifications": rows, "unread": sum(1 for row in rows if not row["read"])}
+def get_notifications(
+    scope: Literal["active", "trash"] = "active",
+    limit: int = Query(default=40, ge=1, le=200),
+    user: User = Depends(current_user),
+) -> JsonObject:
+    rows = db.notifications_for(user["id"], trash=scope == "trash", limit=limit)
+    unread, trash = db.notification_counts(user["id"])
+    return {"notifications": rows, "unread": unread, "trash_count": trash}
 
 
 @app.post("/api/notifications/read", status_code=204)
 def read_notifications(user: User = Depends(current_user)) -> Response:
     db.mark_notifications_read(user["id"])
     return Response(status_code=204)
+
+
+def _notification_done(done: bool) -> Response:
+    if not done:
+        raise HTTPException(404, "Aviso não encontrado.")
+    return Response(status_code=204)
+
+
+@app.post("/api/notifications/{notification_id}/read", status_code=204)
+def read_notification(notification_id: str, user: User = Depends(current_user)) -> Response:
+    return _notification_done(db.mark_notification_read(user["id"], notification_id))
+
+
+@app.delete("/api/notifications/{notification_id}", status_code=204)
+def delete_notification(notification_id: str, user: User = Depends(current_user)) -> Response:
+    return _notification_done(db.trash_notification(user["id"], notification_id))
+
+
+@app.post("/api/notifications/{notification_id}/restore", status_code=204)
+def restore_notification(notification_id: str, user: User = Depends(current_user)) -> Response:
+    return _notification_done(db.restore_notification(user["id"], notification_id))
+
+
+@app.delete("/api/notifications/{notification_id}/permanent", status_code=204)
+def purge_notification(notification_id: str, user: User = Depends(current_user)) -> Response:
+    return _notification_done(db.purge_notification(user["id"], notification_id))
 
 
 @app.get("/api/lists")
