@@ -2325,15 +2325,15 @@ def test_scrape_attempts_migration_upgrades_and_downgrades(tmp_path, monkeypatch
     tables, indexes, version, columns = state()
     assert "scrape_attempts" in tables
     assert {"ix_scrape_attempts_domain", "ix_scrape_attempts_created"} <= indexes
-    assert version == "012_scrape_attempts"
+    assert version == "013_notification_trash"
     assert "url" not in columns
     assert {"domain", "trigger", "status", "kind", "proxy_used", "duration_ms", "created_at"} <= set(columns)
-    command.downgrade(cfg, "-1")
+    command.downgrade(cfg, "011_subcategories")
     tables, indexes, version, _ = state()
     assert "scrape_attempts" not in tables
     assert version == "011_subcategories"
     command.upgrade(cfg, "head")
-    assert state()[2] == "012_scrape_attempts"
+    assert state()[2] == "013_notification_trash"
 
 
 # --- Role values and best-effort e-mail logs ---
@@ -2433,3 +2433,78 @@ def test_return_annotations_do_not_become_response_models():
     # The real routes keep the empty response schema the web and Flutter clients were generated from.
     lists = app.openapi()["paths"]["/api/lists"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
     assert lists == {}
+
+
+# --- Notification trash ---
+def _notify(user_id, title):
+    from app import db
+
+    db.add_notification(user_id, "price_drop", title, "corpo", item_id=None, list_id=None)
+
+
+def test_notifications_read_trash_restore_and_purge(client):
+    ana, ana_user = _auth(client, "avisos@example.com")
+    bia, bia_user = _auth(client, "avisos-bia@example.com")
+    for title in ("Um", "Dois", "Tres"):
+        _notify(ana_user["id"], title)
+    _notify(bia_user["id"], "Da Bia")
+
+    listed = client.get("/api/notifications", headers=ana).json()
+    assert listed["unread"] == 3
+    assert listed["trash_count"] == 0
+    first, second, third = (row["id"] for row in listed["notifications"])
+    assert all(row["deleted_at"] is None for row in listed["notifications"])
+
+    # One notification read: only that one, and only for its owner.
+    assert client.post(f"/api/notifications/{first}/read", headers=bia).status_code == 404
+    assert client.post(f"/api/notifications/{first}/read", headers=ana).status_code == 204
+    assert client.post(f"/api/notifications/{first}/read", headers=ana).status_code == 204
+    after = client.get("/api/notifications", headers=ana).json()
+    assert after["unread"] == 2
+    assert [row["read"] for row in after["notifications"]].count(True) == 1
+
+    # Deleting moves to the trash, leaves the unread count, and is private.
+    assert client.delete(f"/api/notifications/{second}", headers=bia).status_code == 404
+    assert client.delete(f"/api/notifications/{second}", headers=ana).status_code == 204
+    assert client.delete(f"/api/notifications/{second}", headers=ana).status_code == 404
+    shown = client.get("/api/notifications", headers=ana).json()
+    assert second not in [row["id"] for row in shown["notifications"]]
+    assert shown["unread"] == 1
+    assert shown["trash_count"] == 1
+    trash = client.get("/api/notifications", params={"scope": "trash"}, headers=ana).json()
+    assert [row["id"] for row in trash["notifications"]] == [second]
+    assert trash["notifications"][0]["deleted_at"]
+    assert client.get("/api/notifications", params={"scope": "trash"}, headers=bia).json()["notifications"] == []
+    assert client.get("/api/notifications", params={"scope": "nope"}, headers=ana).status_code == 422
+
+    # A trashed notification cannot be marked read and "read all" ignores it.
+    assert client.post(f"/api/notifications/{second}/read", headers=ana).status_code == 404
+    assert client.post("/api/notifications/read", headers=ana).status_code == 204
+    assert client.get("/api/notifications", headers=ana).json()["unread"] == 0
+
+    # Only the trash can be purged; restoring brings it back as it was.
+    assert client.delete(f"/api/notifications/{third}/permanent", headers=ana).status_code == 404
+    assert client.post(f"/api/notifications/{third}/restore", headers=ana).status_code == 404
+    assert client.post(f"/api/notifications/{second}/restore", headers=bia).status_code == 404
+    assert client.post(f"/api/notifications/{second}/restore", headers=ana).status_code == 204
+    restored = client.get("/api/notifications", headers=ana).json()
+    assert second in [row["id"] for row in restored["notifications"]]
+    assert restored["trash_count"] == 0
+
+    client.delete(f"/api/notifications/{second}", headers=ana)
+    assert client.delete(f"/api/notifications/{second}/permanent", headers=bia).status_code == 404
+    assert client.delete(f"/api/notifications/{second}/permanent", headers=ana).status_code == 204
+    assert client.delete(f"/api/notifications/{second}/permanent", headers=ana).status_code == 404
+    gone = client.get("/api/notifications", params={"scope": "trash"}, headers=ana).json()
+    assert gone["notifications"] == []
+    assert gone["trash_count"] == 0
+    assert client.get("/api/notifications", headers=bia).json()["unread"] == 1
+
+
+def test_unread_count_covers_more_than_the_listed_page(client):
+    headers, user = _auth(client, "muitos@example.com")
+    for number in range(5):
+        _notify(user["id"], f"Aviso {number}")
+    page = client.get("/api/notifications", params={"limit": 2}, headers=headers).json()
+    assert len(page["notifications"]) == 2
+    assert page["unread"] == 5

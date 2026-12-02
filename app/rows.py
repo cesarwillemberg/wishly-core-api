@@ -180,6 +180,7 @@ class Notification(TypedDict):
     list_id: str | None
     read: bool
     created_at: str
+    deleted_at: str | None
 
 
 class PricePoint(TypedDict):

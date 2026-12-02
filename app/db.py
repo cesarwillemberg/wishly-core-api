@@ -1963,25 +1963,91 @@ def add_notification(
         )
 
 
-def notifications_for(user_id: str) -> list[Notification]:
+def _notification(row: Any) -> Notification:
+    return {
+        "id": row["id"],
+        "kind": row["kind"],
+        "title": row["title"],
+        "body": row["body"],
+        "item_id": row["item_id"],
+        "list_id": row["list_id"],
+        "read": row["read_at"] is not None,
+        "created_at": row["created_at"],
+        "deleted_at": row["deleted_at"],
+    }
+
+
+def notifications_for(user_id: str, *, trash: bool = False, limit: int = 40) -> list[Notification]:
+    """The newest notifications of one person: the shown ones, or the ones in the trash."""
+    condition = "deleted_at IS NOT NULL" if trash else "deleted_at IS NULL"
+    order = "deleted_at DESC, created_at DESC" if trash else "created_at DESC"
     with connect() as conn:
         rows = conn.execute(
-            "SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 40",
-            (user_id,),
+            f"SELECT * FROM notifications WHERE user_id = ? AND {condition} ORDER BY {order} LIMIT ?",
+            (user_id, limit),
         ).fetchall()
-    return [
-        {
-            "id": row["id"],
-            "kind": row["kind"],
-            "title": row["title"],
-            "body": row["body"],
-            "item_id": row["item_id"],
-            "list_id": row["list_id"],
-            "read": row["read_at"] is not None,
-            "created_at": row["created_at"],
-        }
-        for row in rows
-    ]
+    return [_notification(row) for row in rows]
+
+
+def notification_counts(user_id: str) -> tuple[int, int]:
+    """(unread, in the trash) over every notification of the person, not only the ones listed."""
+    with connect() as conn:
+        row = conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE WHEN deleted_at IS NULL AND read_at IS NULL THEN 1 ELSE 0 END), 0) AS unread,
+                COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS trash
+            FROM notifications WHERE user_id = ?
+            """,
+            (user_id,),
+        ).fetchone()
+    return int(row["unread"]), int(row["trash"])
+
+
+def mark_notification_read(user_id: str, notification_id: str) -> bool:
+    """Marks one shown notification as read. False when it is not this person's or is in the trash."""
+    with connect() as conn:
+        cursor = conn.execute(
+            """
+            UPDATE notifications SET read_at = COALESCE(read_at, ?)
+            WHERE id = ? AND user_id = ? AND deleted_at IS NULL
+            """,
+            (utc_now(), notification_id, user_id),
+        )
+        return cursor.rowcount > 0
+
+
+def trash_notification(user_id: str, notification_id: str) -> bool:
+    """Moves a shown notification to the trash. It also counts as read, so it never inflates the badge."""
+    now = utc_now()
+    with connect() as conn:
+        cursor = conn.execute(
+            """
+            UPDATE notifications SET deleted_at = ?, read_at = COALESCE(read_at, ?)
+            WHERE id = ? AND user_id = ? AND deleted_at IS NULL
+            """,
+            (now, now, notification_id, user_id),
+        )
+        return cursor.rowcount > 0
+
+
+def restore_notification(user_id: str, notification_id: str) -> bool:
+    with connect() as conn:
+        cursor = conn.execute(
+            "UPDATE notifications SET deleted_at = NULL WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL",
+            (notification_id, user_id),
+        )
+        return cursor.rowcount > 0
+
+
+def purge_notification(user_id: str, notification_id: str) -> bool:
+    """Removes a notification for good. Only what is already in the trash can be removed."""
+    with connect() as conn:
+        cursor = conn.execute(
+            "DELETE FROM notifications WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL",
+            (notification_id, user_id),
+        )
+        return cursor.rowcount > 0
 
 
 def reorder_items(list_id: str, ids: list[str]) -> None:
@@ -1997,6 +2063,6 @@ def reorder_items(list_id: str, ids: list[str]) -> None:
 def mark_notifications_read(user_id: str) -> None:
     with connect() as conn:
         conn.execute(
-            "UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL",
+            "UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL AND deleted_at IS NULL",
             (utc_now(), user_id),
         )
