@@ -15,14 +15,22 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import dataclass, field
+from collections.abc import Iterator
+from dataclasses import dataclass, field, replace
+from typing import Any, Literal
 from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
+from bs4.element import Tag
 
 from app.fetch import TIMEOUT_ERROR, FetchResult, fetch_html, host_matches
 
 logger = logging.getLogger("wishly.extract")
+
+# What the clients see on the item. "pending" exists only on stored items, never on a read.
+ScrapeStatus = Literal["ok", "partial", "failed"]
+# Internal failure class from _classify. Not sent to the clients.
+FailureKind = Literal["ok", "parse", "blocked", "not_found", "rate_limited", "timeout", "network"]
 
 BLOCKED_MESSAGE = "Essa loja bloqueia a busca automática; edite o preço manualmente"
 PARSE_MESSAGE = "Não consegui ler o preço; edite manualmente"
@@ -31,14 +39,14 @@ RATE_LIMITED_MESSAGE = "A loja limitou as consultas agora. Toque em Tentar de no
 TIMEOUT_MESSAGE = "A loja demorou para responder. Toque em Tentar de novo."
 # Failures with their own message. The clients pick the retry button from the message text,
 # so the ones worth retrying say "Tentar de novo".
-_KIND_MESSAGES = {
+_KIND_MESSAGES: dict[FailureKind, str] = {
     "blocked": BLOCKED_MESSAGE,
     "not_found": NOT_FOUND_MESSAGE,
     "rate_limited": RATE_LIMITED_MESSAGE,
     "timeout": TIMEOUT_MESSAGE,
 }
 # A store that refuses the server's address may still answer through the optional proxy.
-PROXY_KINDS = frozenset({"blocked", "rate_limited"})
+PROXY_KINDS: frozenset[FailureKind] = frozenset({"blocked", "rate_limited"})
 PENDING_NAME = "Buscando nome…"
 _KABUM_ID = re.compile(r"/produto/(\d+)")
 _STORE_SUFFIX = re.compile(
@@ -49,13 +57,16 @@ _STORE_SUFFIX = re.compile(
 _TYPE_SPLIT = re.compile(r"[/#:]")
 
 
-@dataclass
+@dataclass(frozen=True)
 class Extracted:
+    """One read of a product page. Frozen: the in-memory scrape cache hands the same
+    instance to several items and threads, so changes go through dataclasses.replace."""
+
     image_url: str | None = None
     price: float | None = None
     currency: str | None = None
     title: str | None = None
-    status: str = "failed"
+    status: ScrapeStatus = "failed"
     message: str | None = None
     image_source: str | None = None
     price_source: str | None = None
@@ -66,7 +77,7 @@ class Extracted:
     # Internal only, never sent to clients: the failure class from _classify
     # (ok, parse, blocked, not_found, rate_limited, timeout, network), its reason,
     # and whether the optional proxy was asked.
-    kind: str | None = None
+    kind: FailureKind | None = None
     reason: str | None = None
     proxy_used: bool = False
 
@@ -83,7 +94,8 @@ class _Draft:
     base: str = ""
     notes: list[str] = field(default_factory=list)
 
-    def set_image(self, value, source: str) -> None:
+    # `value` arguments come straight from page JSON or HTML attributes, so they stay Any.
+    def set_image(self, value: Any, source: str) -> None:
         if self.image:
             return
         chosen = _best_image(_collect_urls(value), self.base)
@@ -91,7 +103,7 @@ class _Draft:
             self.image = chosen
             self.image_source = source
 
-    def set_price(self, value, source: str, currency=None, *, br_text: bool = False) -> None:
+    def set_price(self, value: Any, source: str, currency: Any = None, *, br_text: bool = False) -> None:
         if self.price is not None:
             if not self.currency:
                 self.currency = normalize_currency(currency) or currency_from_text(str(value) if value is not None else "")
@@ -107,7 +119,7 @@ class _Draft:
             or self.currency
         )
 
-    def set_title(self, value, source: str) -> None:
+    def set_title(self, value: Any, source: str) -> None:
         if self.title or not isinstance(value, str):
             return
         text = clean_product_title(value)
@@ -120,8 +132,6 @@ def extract_product(url: str, *, allow_proxy: bool = True) -> Extracted:
     """Read one product link. `allow_proxy=False` skips the paid proxy, as the daily price check does by default."""
     api_product, api_note = fetch_kabum_product(url)
     if api_product is not None and api_product.price is not None:
-        api_product.kind = api_product.kind or "ok"
-        api_product.reason = api_product.reason or "kabum-api"
         logger.info("scrape %s", api_product.scrape_error)
         return api_product
     fetched = fetch_html(url)
@@ -129,21 +139,20 @@ def extract_product(url: str, *, allow_proxy: bool = True) -> Extracted:
     if result.price is None and api_product is not None and api_product.price is not None:
         result = api_product
     elif api_note and result.price is None:
-        result.scrape_error = f"{result.scrape_error}; {api_note}"[:240]
+        result = replace(result, scrape_error=_append_note(result.scrape_error, api_note))
     if allow_proxy and result.price is None and result.kind in PROXY_KINDS:
         from app.fetch import fetch_via_proxy
 
         proxied = fetch_via_proxy(url)
         if proxied is not None:
-            result.proxy_used = True
+            result = replace(result, proxy_used=True)
         if proxied is not None and proxied.html:
             parsed = _from_fetch(proxied)
-            parsed.proxy_used = True
-            parsed.scrape_error = f"{parsed.scrape_error}; via-proxy"[:240]
+            parsed = replace(parsed, proxy_used=True, scrape_error=_append_note(parsed.scrape_error, "via-proxy"))
             if parsed.price is not None or parsed.kind not in PROXY_KINDS:
                 result = parsed
             else:
-                result.scrape_error = f"{result.scrape_error}; proxy-still-blocked"[:240]
+                result = replace(result, scrape_error=_append_note(result.scrape_error, "proxy-still-blocked"))
     logger.info(
         "scrape url=%s http=%s via=%s final=%s price=%s image=%s err=%s message=%s",
         url,
@@ -156,6 +165,11 @@ def extract_product(url: str, *, allow_proxy: bool = True) -> Extracted:
         result.message,
     )
     return result
+
+
+def _append_note(current: str | None, note: str) -> str:
+    """scrape_error keeps every step, cut to the 240 characters the column stores."""
+    return f"{current}; {note}"[:240]
 
 
 def extract_html(html: str, url: str, *, status: int = 200, final_url: str | None = None) -> Extracted:
@@ -198,7 +212,7 @@ def _from_fetch(fetched: FetchResult) -> Extracted:
     return _finish(draft, fetched, soup)
 
 
-def parse_price(value, *, br_text: bool = False) -> float | None:
+def parse_price(value: Any, *, br_text: bool = False) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
@@ -220,7 +234,7 @@ def parse_price(value, *, br_text: bool = False) -> float | None:
     return number
 
 
-def normalize_currency(value) -> str | None:
+def normalize_currency(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     text = value.strip().upper()
@@ -309,7 +323,7 @@ def fallback_product_name(url: str) -> str:
     return f"{store_name(url)} produto"
 
 
-def _positive_price(value) -> float | None:
+def _positive_price(value: object) -> float | None:
     parsed = parse_price(value)
     if parsed is None or parsed <= 0:
         return None
@@ -321,32 +335,27 @@ def product_from_kabum_catalog(payload: dict, url: str) -> Extracted | None:
     if not isinstance(attrs, dict):
         return None
     price = _positive_price(attrs.get("price_with_discount")) or _positive_price(attrs.get("price"))
-    images = attrs.get("images") if isinstance(attrs.get("images"), list) else []
-    image = next((item for item in images if isinstance(item, str) and item.startswith("http")), None)
-    title = clean_product_title(attrs.get("title") or "")
-    if price is None and not image and not title:
-        return None
-    return Extracted(
-        image_url=image,
-        price=price,
-        currency="BRL" if price is not None else None,
-        title=title or None,
-        status="ok" if price is not None and image else "partial",
-        message=None if price is not None else PARSE_MESSAGE,
-        image_source="kabum-api" if image else None,
-        price_source="kabum-api" if price is not None else None,
-        final_url=url,
-        via="kabum-api",
-    )
+    image = _first_http_url(attrs.get("images"))
+    title = clean_product_title(str(attrs.get("title") or ""))
+    return _kabum_result(price, image, title, url)
 
 
 def product_from_kabum_description(payload: dict, url: str) -> Extracted | None:
     if not isinstance(payload, dict):
         return None
     price = _positive_price(payload.get("preco_desconto")) or _positive_price(payload.get("preco"))
-    photos = payload.get("fotos") if isinstance(payload.get("fotos"), list) else []
-    image = next((item for item in photos if isinstance(item, str) and item.startswith("http")), None)
+    image = _first_http_url(payload.get("fotos"))
     title = clean_product_title(str(payload.get("nome") or ""))
+    return _kabum_result(price, image, title, url)
+
+
+def _first_http_url(value: object) -> str | None:
+    if not isinstance(value, list):
+        return None
+    return next((item for item in value if isinstance(item, str) and item.startswith("http")), None)
+
+
+def _kabum_result(price: float | None, image: str | None, title: str, url: str) -> Extracted | None:
     if price is None and not image and not title:
         return None
     return Extracted(
@@ -360,6 +369,8 @@ def product_from_kabum_description(payload: dict, url: str) -> Extracted | None:
         price_source="kabum-api" if price is not None else None,
         final_url=url,
         via="kabum-api",
+        kind="ok" if price is not None else "parse",
+        reason="kabum-api",
     )
 
 
@@ -394,9 +405,12 @@ def fetch_kabum_product(url: str) -> tuple[Extracted | None, str]:
                 except ValueError:
                     continue
                 if parsed is not None and parsed.price is not None:
-                    parsed.http_status = response.status_code
-                    parsed.final_url = str(response.url)
-                    parsed.scrape_error = note[:240]
+                    parsed = replace(
+                        parsed,
+                        http_status=response.status_code,
+                        final_url=str(response.url),
+                        scrape_error=note[:240],
+                    )
                     return parsed, note
     except Exception as exc:
         logger.info("kabum api failed id=%s err=%s", product_id, exc)
@@ -487,7 +501,7 @@ _CHALLENGE_MARKUP = (
 )
 
 
-def _classify(soup: BeautifulSoup | None, fetched: FetchResult) -> tuple[str, str]:
+def _classify(soup: BeautifulSoup | None, fetched: FetchResult) -> tuple[FailureKind, str]:
     final = (fetched.final_url or fetched.url or "").lower()
     if fetched.status in {404, 410}:
         return "not_found", f"http-{fetched.status}"
@@ -529,7 +543,7 @@ def _classify(soup: BeautifulSoup | None, fetched: FetchResult) -> tuple[str, st
     return "parse", "no-price"
 
 
-def _scrape_note(kind: str, reason: str, fetched: FetchResult) -> str:
+def _scrape_note(kind: FailureKind, reason: str, fetched: FetchResult) -> str:
     final = (fetched.final_url or fetched.url or "")[:140]
     return f"{kind} reason={reason} http={fetched.status} via={fetched.via} len={len(fetched.html or '')} final={final}"[:240]
 
@@ -540,6 +554,8 @@ def _finish(draft: _Draft, fetched: FetchResult, soup: BeautifulSoup) -> Extract
         if host.endswith(".br"):
             draft.currency = "BRL"
     kind, reason = _classify(soup, fetched)
+    message: str | None
+    status: ScrapeStatus
     if draft.price is None and kind == "blocked":
         final = (fetched.final_url or fetched.url or "").lower()
         if "mercado" in final and ("account-verification" in final or reason == "mercadolivre-challenge"):
@@ -602,10 +618,20 @@ def _apply_extruct(html: str, url: str, draft: _Draft) -> None:
         _apply_microdata_item(item, draft)
 
 
+def _attr(tag: Tag, name: str) -> str:
+    """An attribute as text. BeautifulSoup gives a list for multi-valued attributes such as class."""
+    value = tag.get(name)
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return " ".join(value)
+
+
 def _apply_jsonld_scripts(soup: BeautifulSoup, draft: _Draft) -> None:
     for script in soup.find_all("script"):
-        kind = (script.get("type") or "").lower()
-        if "ld+json" not in kind:
+        script_type = _attr(script, "type").lower()
+        if "ld+json" not in script_type:
             continue
         raw = script.string or script.get_text() or ""
         try:
@@ -615,7 +641,7 @@ def _apply_jsonld_scripts(soup: BeautifulSoup, draft: _Draft) -> None:
         _apply_jsonld_node(payload, draft)
 
 
-def _apply_jsonld_node(node, draft: _Draft) -> None:
+def _apply_jsonld_node(node: Any, draft: _Draft) -> None:
     products = [item for item in _walk_nodes(node) if "Product" in _types(item)]
     if not products:
         return
@@ -715,7 +741,7 @@ def _apply_amazon(soup: BeautifulSoup, draft: _Draft) -> None:
     if image is not None:
         chosen = image.get("data-old-hires") or image.get("data-a-hires")
         if not chosen:
-            dynamic = image.get("data-a-dynamic-image")
+            dynamic = _attr(image, "data-a-dynamic-image")
             if dynamic:
                 try:
                     parsed = json.loads(dynamic)
@@ -735,7 +761,7 @@ def _apply_amazon(soup: BeautifulSoup, draft: _Draft) -> None:
                 break
 
 
-def _amazon_price_text(container) -> str | None:
+def _amazon_price_text(container: Tag) -> str | None:
     offscreen = container.select_one(".a-offscreen")
     if offscreen is not None:
         text = offscreen.get_text(" ", strip=True)
@@ -778,8 +804,7 @@ def _apply_embedded_json(soup: BeautifulSoup, draft: _Draft) -> None:
     for script in soup.find_all("script"):
         if script.get("id") == "__NEXT_DATA__":
             continue
-        kind = (script.get("type") or "").lower()
-        if kind == "application/json":
+        if _attr(script, "type").lower() == "application/json":
             blobs.append(("json:embedded", script.string or script.get_text() or ""))
     best: tuple | None = None
     for source, raw in blobs:
@@ -831,10 +856,10 @@ def _apply_generic_image(soup: BeautifulSoup, draft: _Draft) -> None:
     draft.set_image(candidates, "html:img")
 
 
-def _best_embedded(payload) -> tuple | None:
+def _best_embedded(payload: Any) -> tuple | None:
     best = None
 
-    def walk(node, path: tuple[str, ...]) -> None:
+    def walk(node: Any, path: tuple[str, ...]) -> None:
         nonlocal best
         if isinstance(node, dict):
             score, price, currency, image = _score_embedded(node)
@@ -904,14 +929,14 @@ def _price_from_mapping(node: dict) -> tuple:
     return None, None
 
 
-def _image_value(node: dict):
+def _image_value(node: dict) -> Any:
     for key in ("image", "imageUrl", "image_url", "thumbnail", "picture", "photo", "images"):
         if node.get(key):
             return node[key]
     return None
 
 
-def _offers(product: dict):
+def _offers(product: dict) -> Iterator[dict]:
     offers = product.get("offers")
     if isinstance(offers, list):
         nodes = offers
@@ -963,7 +988,7 @@ def _product_score(product: dict, page_url: str) -> int:
     return score
 
 
-def _walk_nodes(node):
+def _walk_nodes(node: Any) -> Iterator[dict]:
     if isinstance(node, list):
         for item in node:
             yield from _walk_nodes(item)
@@ -990,7 +1015,7 @@ def _types(node: dict) -> list[str]:
     return names
 
 
-def _first_str(value) -> str | None:
+def _first_str(value: Any) -> str | None:
     if isinstance(value, str):
         text = value.strip()
         return text or None
@@ -1007,10 +1032,10 @@ def _first_str(value) -> str | None:
     return None
 
 
-def _collect_urls(value) -> list[str]:
+def _collect_urls(value: Any) -> list[str]:
     found: list[str] = []
 
-    def add(item) -> None:
+    def add(item: Any) -> None:
         if isinstance(item, str):
             found.append(item)
         elif isinstance(item, dict):

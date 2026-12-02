@@ -716,6 +716,52 @@ def test_httpx_peer_check_refuses_an_internal_address():
     with pytest.raises(ValueError, match="rede interna"):
         _check_httpx_peer(Response(("127.0.0.1", 443)), "loja.example")
 
+    class NoStream:
+        extensions: dict = {}
+
+    class Broken:
+        def get_extra_info(self, name):
+            raise AttributeError(name)
+
+    class BrokenStream:
+        extensions = {"network_stream": Broken()}
+
+    # Without the connected address the body is never read.
+    for response in (NoStream(), BrokenStream(), Response(None)):
+        with pytest.raises(fetch_module.UnverifiedPeer):
+            _check_httpx_peer(response, "loja.example")
+
+
+def test_unverified_httpx_peer_is_a_network_failure_not_a_page(monkeypatch):
+    _fake_dns(monkeypatch, {"loja.example": [PUBLIC_IP]})
+
+    def curl_down(url, timeout, **kwargs):
+        raise OSError("curl down")
+
+    monkeypatch.setattr("app.fetch._with_curl", curl_down)
+    real_client = httpx.Client
+
+    def client(*args, **kwargs):
+        kwargs.pop("http2", None)
+        kwargs["transport"] = httpx.MockTransport(lambda request: httpx.Response(200, html="<html>" + "x" * 900 + "</html>"))
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr("app.fetch.httpx.Client", client)
+    result = fetch_module.fetch_html("https://loja.example/p/1")
+    assert result.html == ""
+    assert result.status is None
+
+
+def test_extraction_results_are_immutable():
+    import dataclasses
+
+    result = extract_html("<html><head><title>Copo</title></head></html>", "https://loja.example/p/1")
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        result.price = 10.0  # type: ignore[misc]
+    fetched = FetchResult(True, "https://loja.example/p/1", "https://loja.example/p/1", 200, "<html></html>", None, "test")
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        fetched.html = "outra"  # type: ignore[misc]
+
 
 def _mock_httpx(monkeypatch, handler):
     real_client = httpx.Client
@@ -726,6 +772,8 @@ def _mock_httpx(monkeypatch, handler):
         return real_client(*args, **kwargs)
 
     monkeypatch.setattr("app.fetch.httpx.Client", client)
+    # A mocked transport has no socket, so it reports no address; the real check fails closed.
+    monkeypatch.setattr("app.fetch._peer_address", lambda response: PUBLIC_IP)
 
 
 def test_httpx_follows_checked_redirects_and_cuts_huge_pages(monkeypatch):

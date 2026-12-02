@@ -1,0 +1,15 @@
+# Type checking with ty (https://docs.astral.sh/ty/). Run: ty check
+# Only the store fetching and parsing modules for now; add files here as they get annotated.
+
+[environment]
+# The version in the Dockerfile that runs on Render.
+python-version = "3.12"
+
+[src]
+include = [
+  "app/fetch.py",
+  "app/extractor.py",
+]
+
+[terminal]
+output-format = "concise"
