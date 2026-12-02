@@ -43,5 +43,8 @@ services:
         value: ""
       - key: IOS_APP_ID
         value: TEAMID.com.wishly.app
+      # Same value as WISHLY_BFF_SECRET on the web site (Vercel). Lets rate limits see the real visitor IP.
+      - key: WISHLY_BFF_SECRET
+        sync: false
       - key: PYTHONUNBUFFERED
         value: "1"
