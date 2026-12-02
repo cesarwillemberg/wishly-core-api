@@ -59,7 +59,7 @@ ty check
 python scripts/live_report.py
 ```
 
-`ty check` type-checks the `app` package (see `ty.toml`). Tests, Alembic revisions, and scripts are not checked yet. `psycopg` may be missing locally (Python 3.15 has no wheel for it), so its imports are allowed to stay unresolved.
+`ty check` type-checks `app`, `tests`, `alembic`, and `scripts` (see `ty.toml`). Ruff requires type annotations on every function outside `tests/`. The dictionaries that `app/db.py` returns are described by the TypedDicts in `app/rows.py`. `psycopg` may be missing locally (Python 3.15 has no wheel for it), so its imports are allowed to stay unresolved.
 
 Accounts, lists, and items are created by Alembic. Startup runs `alembic upgrade head`, and if the database is already at head it stops after reading `alembic_version`. Set `WISHLY_MIGRATE=0` only after Render's pre-deploy command is `alembic upgrade head` (`render.yaml` sets that for a new Blueprint). If this database still has the old single `items` table, those rows move into **Minha lista** for the first account that signs up. A brand-new Postgres database starts empty. The free Render disk does not keep SQLite across restarts, so production must set `DATABASE_URL`.
 
