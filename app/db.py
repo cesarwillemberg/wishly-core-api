@@ -13,7 +13,7 @@ import os
 import sqlite3
 import threading
 from contextvars import ContextVar, Token
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -1713,6 +1713,140 @@ def items_due_for_price_check(limit: int = 15) -> list[dict]:
             (limit,),
         ).fetchall()
     return [row_to_item(row) for row in rows]
+
+
+SCRAPE_ATTEMPT_DAYS = 90
+_ATTEMPT_TEXT_LIMIT = 120
+
+
+def scrape_attempt_days() -> int:
+    raw = (os.environ.get("WISHLY_SCRAPE_ATTEMPT_DAYS") or "").strip()
+    if not raw:
+        return SCRAPE_ATTEMPT_DAYS
+    try:
+        return min(max(1, int(raw)), 3650)
+    except ValueError:
+        return SCRAPE_ATTEMPT_DAYS
+
+
+def _clip(value, limit: int = _ATTEMPT_TEXT_LIMIT) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text[:limit] or None
+
+
+def record_scrape_attempt(
+    *,
+    domain: str,
+    trigger: str,
+    item_id: str | None = None,
+    status: str | None = None,
+    kind: str | None = None,
+    reason: str | None = None,
+    via: str | None = None,
+    http_status: int | None = None,
+    proxy_used: bool = False,
+    price_found: bool = False,
+    image_found: bool = False,
+    duration_ms: int | None = None,
+    now: datetime | None = None,
+) -> None:
+    """Store one page read and drop rows older than WISHLY_SCRAPE_ATTEMPT_DAYS.
+
+    Inside a request this shares the request transaction. On Postgres a failed
+    insert would abort that transaction, so it runs in a savepoint.
+    """
+    moment = now or datetime.now(timezone.utc)
+    cutoff = (moment - timedelta(days=scrape_attempt_days())).isoformat()
+    with connect() as conn:
+        postgres = bool(getattr(conn, "_postgres", False))
+        if postgres:
+            conn.execute("SAVEPOINT scrape_attempt")
+        try:
+            conn.execute(
+                """
+                INSERT INTO scrape_attempts
+                  (id, item_id, domain, trigger, status, kind, reason, via, http_status,
+                   proxy_used, price_found, image_found, duration_ms, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(uuid4()),
+                    item_id,
+                    _clip(domain, 253) or "desconhecido",
+                    _clip(trigger, 20) or "unknown",
+                    _clip(status, 20),
+                    _clip(kind, 40),
+                    _clip(reason),
+                    _clip(via, 40),
+                    int(http_status) if http_status is not None else None,
+                    1 if proxy_used else 0,
+                    1 if price_found else 0,
+                    1 if image_found else 0,
+                    max(0, int(duration_ms)) if duration_ms is not None else None,
+                    moment.isoformat(),
+                ),
+            )
+            conn.execute("DELETE FROM scrape_attempts WHERE created_at < ?", (cutoff,))
+        except Exception:
+            if postgres:
+                conn.execute("ROLLBACK TO SAVEPOINT scrape_attempt")
+            raise
+        if postgres:
+            conn.execute("RELEASE SAVEPOINT scrape_attempt")
+
+
+def scrape_report(days: int = 30, *, now: datetime | None = None) -> dict:
+    """Per-domain counts of page reads in the last `days` days, busiest domain first."""
+    moment = now or datetime.now(timezone.utc)
+    since = (moment - timedelta(days=days)).isoformat()
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT domain, status, kind, proxy_used, price_found, image_found, duration_ms
+            FROM scrape_attempts WHERE created_at >= ?
+            """,
+            (since,),
+        ).fetchall()
+    domains: dict[str, dict] = {}
+    durations: dict[str, list[int]] = {}
+    for row in rows:
+        domain = row["domain"]
+        entry = domains.setdefault(
+            domain,
+            {
+                "domain": domain,
+                "total": 0,
+                "ok": 0,
+                "partial": 0,
+                "failed": 0,
+                "kinds": {},
+                "price_found": 0,
+                "image_found": 0,
+                "proxy_used": 0,
+                "proxy_success": 0,
+                "avg_duration_ms": None,
+            },
+        )
+        entry["total"] += 1
+        status = row["status"]
+        if status in {"ok", "partial", "failed"}:
+            entry[status] += 1
+        kind = row["kind"] or "unknown"
+        entry["kinds"][kind] = entry["kinds"].get(kind, 0) + 1
+        price_found = bool(row["price_found"])
+        entry["price_found"] += 1 if price_found else 0
+        entry["image_found"] += 1 if row["image_found"] else 0
+        if row["proxy_used"]:
+            entry["proxy_used"] += 1
+            entry["proxy_success"] += 1 if price_found else 0
+        if row["duration_ms"] is not None:
+            durations.setdefault(domain, []).append(int(row["duration_ms"]))
+    for domain, values in durations.items():
+        domains[domain]["avg_duration_ms"] = round(sum(values) / len(values))
+    ordered = sorted(domains.values(), key=lambda entry: (-entry["total"], entry["domain"]))
+    return {"days": days, "since": since, "total": len(rows), "domains": ordered}
 
 
 def editors_of_list(list_id: str) -> list[dict]:
