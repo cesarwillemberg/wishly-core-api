@@ -282,10 +282,12 @@ def _greeting_name(user: User) -> str | None:
     return rules.first_name(user["full_name"]) if user["full_name"] else None
 
 
-def _require_password(user: User, password: str | None) -> StoredUser:
+def _require_password(user: User, password: str | None, *, status: int = 401) -> StoredUser:
+    """The stored account once `password` matches. A form that is not a sign-in asks for `status=400`, because
+    the web treats any 401 as an expired session and would send the person away."""
     found = db.get_user_by_email(user["email"])
     if found is None or not verify_password(password or "", found["password_hash"]):
-        raise HTTPException(401, "Senha atual incorreta.")
+        raise HTTPException(status, "Senha atual incorreta.")
     return found
 
 
@@ -636,7 +638,7 @@ def patch_profile(
         address = db.get_address(user["id"])
         if address is not None and address["country"] != "BR":
             raise HTTPException(400, "O CPF é só para quem mora no Brasil.")
-        _require_password(user, body.password)
+        _require_password(user, body.password, status=400)
     stored: User | None = db.set_profile(user["id"], full_name=full_name, birth_date=birth_date, gender=gender)
     if cpf is not None:
         try:

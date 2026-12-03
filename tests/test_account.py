@@ -584,7 +584,8 @@ def test_old_accounts_are_asked_to_complete_the_profile(client):
     assert patched.status_code == 200, patched.text
     assert patched.json()["profile_complete"] is False  # Brazilian address, no CPF yet
     without_password = client.patch("/api/me/profile", json={"cpf": CPF}, headers=headers)
-    assert without_password.status_code == 401
+    assert without_password.status_code == 400
+    assert without_password.json()["detail"] == "Senha atual incorreta."
     done = client.patch("/api/me/profile", json={"cpf": CPF, "password": "senha-forte"}, headers=headers)
     assert done.status_code == 200 and done.json()["cpf_masked"] == "***.982.247-**"
     assert done.json()["profile_complete"] is True
