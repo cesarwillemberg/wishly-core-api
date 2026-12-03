@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="pt-BR" xmlns="http://www.w3.org/1999/xhtml">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="X-UA-Compatible" content="IE=edge">
+<meta name="color-scheme" content="light dark">
+<meta name="supported-color-schemes" content="light dark">
+<title>$title</title>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="$fonts_url" rel="stylesheet">
+<style>
+  :root { color-scheme: light dark; supported-color-schemes: light dark; }
+  body, table, td, a { -webkit-text-size-adjust: 100%; -ms-text-size-adjust: 100%; }
+  table, td { mso-table-lspace: 0pt; mso-table-rspace: 0pt; }
+  img { -ms-interpolation-mode: bicubic; border: 0; outline: none; text-decoration: none; }
+  @media only screen and (max-width: 620px) {
+    .w-container { width: 100% !important; }
+    .w-pad { padding-left: 20px !important; padding-right: 20px !important; }
+    .w-price { font-size: 28px !important; }
+    .w-button-cell { display: block !important; padding: 0 0 10px 0 !important; }
+  }
+$dark_css
+</style>
+</head>
+<body class="w-bg" style="margin:0;padding:0;width:100%;background-color:$paper;">
+<div style="display:none;font-size:1px;line-height:1px;max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all;color:$paper;">$preheader$preheader_spacer</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" class="w-bg" bgcolor="$paper" style="background-color:$paper;">
+<tr>
+<td align="center" style="padding:24px 12px 40px 12px;">
+<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" class="w-container" style="width:600px;max-width:600px;">
+<tr>
+<td class="w-brand w-pad" bgcolor="$brand" style="background-color:$brand;border-radius:24px;padding:22px 32px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+<tr>
+<td style="font-family:$display_font;font-size:32px;line-height:1;font-style:italic;font-weight:600;color:$brand_cream;"><a href="$home_url" style="color:$brand_cream;text-decoration:none;">Wishly</a></td>
+<td align="right" style="font-family:$sans_font;font-size:14px;font-weight:600;color:$on_ink;">Alerta de preço</td>
+</tr>
+</table>
+</td>
+</tr>
+<tr>
+<td class="w-pad" style="padding:32px 32px 8px 32px;">
+<h1 class="w-ink" style="margin:0;font-family:$display_font;font-size:30px;line-height:1.2;font-weight:600;color:$ink;">$heading</h1>
+<p class="w-muted" style="margin:8px 0 0 0;font-family:$sans_font;font-size:16px;line-height:1.5;color:$muted;">$intro</p>
+</td>
+</tr>
+$content
+$more
+<tr>
+<td class="w-pad" style="padding:24px 32px 0 32px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+<tr>
+<td class="w-line" style="border-top:1px solid $line;padding-top:20px;font-family:$sans_font;font-size:13px;line-height:1.6;">
+<p class="w-muted" style="margin:0;color:$muted;">$reason</p>
+<p class="w-muted" style="margin:8px 0 0 0;color:$muted;">Para parar de receber estes e-mails, desligue os alertas de preço em <a class="w-ink" href="$settings_url" style="color:$ink;text-decoration:underline;">Configurações</a>.</p>
+</td>
+</tr>
+</table>
+</td>
+</tr>
+</table>
+</td>
+</tr>
+</table>
+</body>
+</html>

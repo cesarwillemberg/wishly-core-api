@@ -43,10 +43,14 @@ from app.extractor import (
     is_block_title,
     store_name,
 )
+from app.email_links import email_image_url, valid_image_link
 from app.fetch import ensure_public_url, fetch_image
 from app.limit import limit_account, limit_auth, limit_invite, limit_scrape
+from app.mail import DropNotice, RenderedEmail, render_price_email
+from app.price_alerts import PriceDrop, bell_body, email_worthy, price_drop_from, should_email
 from app.rows import (
     Category,
+    Editor,
     EmailInviteRow,
     InviteRole,
     Item,
@@ -751,7 +755,7 @@ def _apply_scrape(
             changes.pop("image_source", None)
         saved = db.update_item(item_id, changes)
         if saved and saved.get("price") is not None and ("price" in changes):
-            _note_price_change(saved)
+            _deliver_price_emails(_note_price_change(saved))
     except Exception as exc:
         logger.exception("scrape failed for item %s", item_id)
         if extracted is None:
@@ -796,44 +800,105 @@ def schedule_scrape(
     ).start()
 
 
-def _note_price_change(item: Item) -> None:
+PRICE_DROP_TITLE = "O preço caiu"
+# Who should get an e-mail about which drop; `_deliver_price_emails` decides and sends.
+PendingPriceEmail = tuple[Editor, PriceDrop]
+
+
+def _note_price_change(item: Item) -> list[PendingPriceEmail]:
+    """Record the price, tell owners and editors in the bell, and return the drops worth an e-mail."""
     current = item["price"]
     if current is None:
-        return
+        return []
     recorded = db.record_price(item["id"], current, item["currency"])
-    last = recorded["previous"]
-    price = float(current)
-    if last is None or price > last * 0.99:
-        return
-    drop = round(last - price, 2)
-    title = "O preço caiu"
-    body = f"{item['name'] or 'Um item'} baixou {drop:.2f}."
+    drop = price_drop_from(item, recorded)
+    if drop is None:
+        return []
+    body = bell_body(drop)
+    worthy = email_worthy(drop)
+    pending: list[PendingPriceEmail] = []
     for person in db.editors_of_list(item["list_id"]):
-        db.add_notification(person["id"], "price_drop", title, body, item_id=item["id"], list_id=item["list_id"])
-        if person["email_price_alerts"]:
-            _send_price_email(person["email"], title, body, user_id=person["id"])
+        db.add_notification(
+            person["id"], "price_drop", PRICE_DROP_TITLE, body, item_id=item["id"], list_id=item["list_id"]
+        )
+        if worthy and person["email_price_alerts"]:
+            pending.append((person, drop))
+    return pending
 
 
-def _send_price_email(email: str, title: str, body: str, *, user_id: str) -> None:
-    """Best effort. Logs carry the account id, never the address."""
+def _email_configured() -> bool:
+    return bool(
+        (os.environ.get("RESEND_API_KEY") or "").strip() and (os.environ.get("WISHLY_EMAIL_FROM") or "").strip()
+    )
+
+
+def _deliver_price_emails(pending: list[PendingPriceEmail]) -> int:
+    """One e-mail per person with every drop still due. Never raises; returns how many were sent."""
+    if not pending or not _email_configured():
+        return 0
+    people: dict[str, tuple[Editor, dict[str, PriceDrop]]] = {}
+    for person, drop in pending:
+        people.setdefault(person["id"], (person, {}))[1][drop.item_id] = drop
+    sent = 0
+    now = datetime.now(timezone.utc)
+    list_names: dict[str, str] = {}
+    for person, drops in people.values():
+        try:
+            last = db.last_price_alerts(person["id"], list(drops))
+            due = [drop for drop in drops.values() if should_email(drop, last.get(drop.item_id), now)]
+            if not due:
+                continue
+            notices = []
+            for drop in due:
+                if drop.list_id not in list_names:
+                    list_names[drop.list_id] = db.get_list_name(drop.list_id) or "Sua lista"
+                notices.append(
+                    DropNotice(
+                        drop=drop,
+                        list_name=list_names[drop.list_id],
+                        image_src=email_image_url(drop.item_id, drop.image_url),
+                    )
+                )
+            rendered = render_price_email(notices, web_base=_web_base())
+            if not _send_price_email(person["email"], rendered, user_id=person["id"]):
+                continue
+            for notice in rendered.shown:
+                db.record_price_alert(person["id"], notice.drop.item_id, notice.drop.price, notice.drop.currency)
+            sent += 1
+        except Exception:
+            logger.exception("price email skipped user=%s", person["id"])
+    return sent
+
+
+def _send_price_email(email: str, rendered: RenderedEmail, *, user_id: str) -> bool:
+    """Best effort. Logs carry the account id, never the address. True only when Resend accepted it."""
     key = (os.environ.get("RESEND_API_KEY") or "").strip()
     sender = (os.environ.get("WISHLY_EMAIL_FROM") or "").strip()
     if not key or not sender:
-        return
+        return False
     try:
         import httpx
 
         response = httpx.post(
             "https://api.resend.com/emails",
             headers={"Authorization": f"Bearer {key}"},
-            json={"from": sender, "to": [email], "subject": title, "text": body},
+            json={
+                "from": sender,
+                "to": [email],
+                "subject": rendered.subject,
+                "html": rendered.html,
+                "text": rendered.text,
+                "headers": {"List-Unsubscribe": f"<{_web_base()}/configuracoes>"},
+            },
             timeout=10,
         )
     except Exception as exc:
         logger.info("price email failed user=%s err=%s", user_id, type(exc).__name__)
-        return
-    if response.status_code >= 400:
+        return False
+    if not 200 <= response.status_code < 300:
         logger.info("price email failed user=%s http=%s", user_id, response.status_code)
+        return False
+    return True
 
 
 def _send_invitation_email(email: str, *, list_name: str, role: InviteRole, token: str) -> None:
@@ -926,7 +991,7 @@ def _enable_info_logs() -> None:
 # Image routes download from the store, which can take 30 s. Holding the request
 # connection meanwhile let a list page full of images drain the Postgres pool, so
 # their few queries each check out and return a connection on their own.
-_STORE_IMAGE_PATH = re.compile(r"/api/(?:items/[^/]+|share/[^/]+/items/[^/]+)/image")
+_STORE_IMAGE_PATH = re.compile(r"/api/(?:items/[^/]+|share/[^/]+/items/[^/]+|email/items/[^/]+)/image")
 
 
 def _needs_db(request: Request) -> bool:
@@ -1071,6 +1136,8 @@ def check_prices(x_cron_secret: str | None = Header(default=None), limit: int = 
     if not x_cron_secret or not hmac.compare_digest(x_cron_secret, secret):
         raise HTTPException(401, "Segredo inválido.")
     checked = 0
+    # Drops found in this run go out together: one e-mail per person, after every item was read.
+    pending: list[PendingPriceEmail] = []
     # The proxy is paid per request, so the daily check skips it unless WISHLY_PROXY_ON_CRON=1.
     allow_proxy = _proxy_on_cron()
     for item in db.items_due_for_price_check(max(1, min(limit, 25))):
@@ -1096,9 +1163,10 @@ def check_prices(x_cron_secret: str | None = Header(default=None), limit: int = 
             },
         )
         if updated and updated.get("price") is not None:
-            _note_price_change(updated)
+            pending.extend(_note_price_change(updated))
             checked += 1
         time.sleep(0.15)
+    _deliver_price_emails(pending)
     return {"checked": checked}
 
 
@@ -2117,6 +2185,19 @@ def shared_item_image(token: str, item_id: str) -> Response:
     if item is None:
         raise HTTPException(404, "Imagem indisponível.")
     return _image_response(item)
+
+
+@app.get("/api/email/items/{item_id}/image", include_in_schema=False)
+def email_item_image(item_id: str, v: str = "", sig: str = "") -> Response:
+    # The photo in a price e-mail: no session, only a link signed for this item and this photo.
+    # Every refusal is the same 404, so the link does not tell whether the item exists.
+    item = db.get_item(item_id)
+    if item is None or not valid_image_link(item_id, item["image_url"], v, sig):
+        raise HTTPException(404, "Imagem indisponível.")
+    try:
+        return _image_response(item)
+    except HTTPException as exc:
+        raise HTTPException(404, "Imagem indisponível.") from exc
 
 
 def _image_response(item: Item) -> Response:

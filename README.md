@@ -27,7 +27,7 @@ export JWT_SECRET=dev-only-change-me-please
 | `QUERO_WEB_DIR` | `../frontend/build/web` when that folder exists | Optional Flutter web build served on `/` |
 | `DATABASE_URL` | unset | Postgres URL (`postgres://` or `postgresql://`). When set, SQLite is not used |
 | `JWT_SECRET` | required | Signs login tokens. At least 16 characters. On Render, `render.yaml` generates it |
-| `PUBLIC_SHORT_BASE` | the request host | Origin of short links, no trailing slash. Production: `https://lista-desejos-backend.onrender.com` |
+| `PUBLIC_SHORT_BASE` | the request host | Origin of short links and of the photo links in price e-mails, no trailing slash. Production: `https://lista-desejos-backend.onrender.com`. Unset, price e-mails go without photos |
 | `PUBLIC_WEB_BASE` | the GitHub Pages URL | Where `/s/{code}` sends the browser. Default `https://cesarwillemberg.github.io/wishly-mobile` |
 | `ANDROID_PACKAGE` | `com.wishly.app` | Package name inside `/.well-known/assetlinks.json` |
 | `ANDROID_SHA256_FINGERPRINTS` | placeholder | Comma-separated signing cert fingerprints. Until you set this, the file contains `REPLACE_WITH_SHA256_FINGERPRINT` |
@@ -78,6 +78,21 @@ Postgres uses a small `psycopg_pool` (1–6 connections, TCP keepalives, a check
 - `GET/POST /api/lists/{id}/items`, plus `PATCH /api/items/{id}` (`purchased` marks it bought), refresh, delete, and the image proxy. A new item and a refresh answer immediately with `"status": "pending"`; the photo and price arrive on a later read. `totals` is what is still to buy. `purchased_totals` is what is already bought. Viewers and the public link can see that flag and cannot change it.
 - `GET /api/health` and `GET /api/health?db=1` (`db_ms` is the checkout plus `SELECT 1`)
 - `GET /api/debug/scrape-report?days=30` (1 to 365), only with `WISHLY_DEBUG_TOKEN` in the `x-wishly-debug` header: page reads per store domain with ok, partial, and failed counts, each failure class (`blocked`, `not_found`, `rate_limited`, `timeout`, `network`, `parse`, `exception`), proxy use, proxy successes, and the average duration. It keeps only the domain of each link, not the link. Not listed in OpenAPI
+
+## Price-drop alerts
+
+Every successful price read is stored in `price_history`. When a price falls at least 1% below the last read (same currency), owners and editors get a bell notification: “{item} baixou de R$ 1.065,16 para R$ 499,90 (-53%).”
+
+People with `email_price_alerts` on also get an e-mail, through Resend, when the drop is at least 5% or at least 20 in the item's currency. After an e-mail, the same item is not e-mailed again for seven days unless the price falls another 5% below the price that e-mail announced. `price_alert_emails` (migration 014) keeps the last e-mail per person and item, and is written only when Resend accepts the e-mail.
+
+- “Atualizar preço” sends a one-item e-mail right away.
+- The daily `POST /api/cron/check-prices` collects every drop of the run and sends one summary per person at the end (up to 10 items; the rest are counted in an “E mais N” line).
+
+The rules are in `app/price_alerts.py`, the e-mail in `app/mail.py` and `app/email_templates/` (HTML tables with inline styles, plain text alongside, `List-Unsubscribe` pointing to `/configuracoes`). Colors come from `app/email_templates/palette.py`, a copy of the tokens in `wishly-web/app/globals.css`: change them together. Fraunces and Outfit load from Google Fonts where the mail program allows it, with Georgia and the system font otherwise.
+
+The photo comes from `GET /api/email/items/{id}/image?v=…&sig=…` on `PUBLIC_SHORT_BASE`: no session, a link signed with a key derived from `JWT_SECRET` and bound to that item and that photo address. A new photo or a deleted item ends the link, and every refusal is the same 404. Without `PUBLIC_SHORT_BASE` the e-mail goes without photos. Not listed in OpenAPI.
+
+`python scripts/preview_email.py` writes sample e-mails to `data/email-preview/` (also with the dark theme forced). `--photo URL` uses a real image and `--send you@example.com` sends them through Resend.
 
 Prices are numbers. `BRL` is formatted by the app as `R$ 1.299,90`. Other ISO currencies are left as returned by the page. The item is saved even when the store page cannot be read. A failed refresh keeps the previous photo and price. Changing the product link does not: the store name is taken from the new domain and the old photo and price are replaced by a new read. A store that answers with a block page is saved with no price and the message “Essa loja bloqueia a busca automática; edite o preço manualmente”.
 

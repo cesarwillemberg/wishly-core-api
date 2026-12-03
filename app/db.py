@@ -35,6 +35,7 @@ from app.rows import (
     Member,
     Money,
     Notification,
+    PriceAlertSent,
     PricePoint,
     PriceRecord,
     Profile,
@@ -1731,6 +1732,10 @@ def record_price(item_id: str, price: float, currency: str | None) -> PriceRecor
             "SELECT price, currency, checked_at FROM price_history WHERE item_id = ? ORDER BY checked_at ASC LIMIT 1",
             (item_id,),
         ).fetchone()
+        summary = conn.execute(
+            "SELECT MIN(price) AS lowest, COUNT(*) AS samples FROM price_history WHERE item_id = ?",
+            (item_id,),
+        ).fetchone()
         conn.execute(
             "INSERT INTO price_history (id, item_id, price, currency, checked_at) VALUES (?, ?, ?, ?, ?)",
             (str(uuid4()), item_id, round(float(price), 2), currency, now),
@@ -1739,7 +1744,45 @@ def record_price(item_id: str, price: float, currency: str | None) -> PriceRecor
         "previous": None if previous is None else round(float(previous["price"]), 2),
         "first": None if first is None else round(float(first["price"]), 2),
         "currency": None if previous is None else previous["currency"],
+        "lowest": _money(summary["lowest"]),
+        "samples": int(summary["samples"] or 0),
     }
+
+
+def last_price_alerts(user_id: str, item_ids: list[str]) -> dict[str, PriceAlertSent]:
+    """The last price-drop e-mail this person got for each of these items, by item id."""
+    if not item_ids:
+        return {}
+    marks, params = _marks(item_ids)
+    with connect() as conn:
+        rows = conn.execute(
+            f"SELECT item_id, price, currency, sent_at FROM price_alert_emails WHERE user_id = ? AND item_id IN ({marks})",
+            (user_id, *params),
+        ).fetchall()
+    return {
+        row["item_id"]: {
+            "item_id": row["item_id"],
+            "price": round(float(row["price"]), 2),
+            "currency": row["currency"],
+            "sent_at": row["sent_at"],
+        }
+        for row in rows
+    }
+
+
+def record_price_alert(user_id: str, item_id: str, price: float, currency: str | None) -> None:
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO price_alert_emails (user_id, item_id, price, currency, sent_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, item_id) DO UPDATE SET
+              price = excluded.price,
+              currency = excluded.currency,
+              sent_at = excluded.sent_at
+            """,
+            (user_id, item_id, round(float(price), 2), currency, utc_now()),
+        )
 
 
 def price_history(item_id: str) -> list[PricePoint]:

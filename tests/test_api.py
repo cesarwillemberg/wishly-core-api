@@ -2325,7 +2325,7 @@ def test_scrape_attempts_migration_upgrades_and_downgrades(tmp_path, monkeypatch
     tables, indexes, version, columns = state()
     assert "scrape_attempts" in tables
     assert {"ix_scrape_attempts_domain", "ix_scrape_attempts_created"} <= indexes
-    assert version == "013_notification_trash"
+    assert version == "014_price_alert_emails"
     assert "url" not in columns
     assert {"domain", "trigger", "status", "kind", "proxy_used", "duration_ms", "created_at"} <= set(columns)
     command.downgrade(cfg, "011_subcategories")
@@ -2333,7 +2333,7 @@ def test_scrape_attempts_migration_upgrades_and_downgrades(tmp_path, monkeypatch
     assert "scrape_attempts" not in tables
     assert version == "011_subcategories"
     command.upgrade(cfg, "head")
-    assert state()[2] == "013_notification_trash"
+    assert state()[2] == "014_price_alert_emails"
 
 
 # --- Role values and best-effort e-mail logs ---
@@ -2356,17 +2356,19 @@ def test_invite_role_is_normalized_and_bad_values_answer_400_in_portuguese():
 def test_price_email_failure_logs_the_account_not_the_address(monkeypatch, caplog):
     import httpx
 
+    from app.mail import RenderedEmail
     from app.main import _send_price_email
 
     monkeypatch.setenv("RESEND_API_KEY", "test-resend-key")
     monkeypatch.setenv("WISHLY_EMAIL_FROM", "Wishly <alertas@example.com>")
+    rendered = RenderedEmail(subject="O preço caiu", preheader="", html="<p>TV</p>", text="TV", shown=())
 
     def broken(*args, **kwargs):
         raise httpx.ConnectError("resend is down")
 
     monkeypatch.setattr(httpx, "post", broken)
     with caplog.at_level(logging.INFO, logger="wishly.api"):
-        _send_price_email("pessoa@example.com", "O preço caiu", "TV baixou 10.00.", user_id="user-123")
+        assert _send_price_email("pessoa@example.com", rendered, user_id="user-123") is False
     assert "user=user-123" in caplog.text
     assert "ConnectError" in caplog.text
     assert "pessoa@example.com" not in caplog.text
@@ -2374,9 +2376,39 @@ def test_price_email_failure_logs_the_account_not_the_address(monkeypatch, caplo
     caplog.clear()
     monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: httpx.Response(422, json={"message": "invalid"}))
     with caplog.at_level(logging.INFO, logger="wishly.api"):
-        _send_price_email("pessoa@example.com", "O preço caiu", "TV baixou 10.00.", user_id="user-123")
+        assert _send_price_email("pessoa@example.com", rendered, user_id="user-123") is False
     assert "http=422" in caplog.text
     assert "pessoa@example.com" not in caplog.text
+
+
+def test_price_email_sends_html_text_and_the_unsubscribe_header(monkeypatch):
+    import httpx
+
+    from app.mail import RenderedEmail
+    from app.main import _send_price_email
+
+    monkeypatch.setenv("RESEND_API_KEY", "test-resend-key")
+    monkeypatch.setenv("WISHLY_EMAIL_FROM", "Wishly <alertas@example.com>")
+    monkeypatch.setenv("PUBLIC_WEB_BASE", "https://wishly.example")
+    calls = []
+
+    def accepted(*args, **kwargs):
+        calls.append(kwargs["json"])
+        return httpx.Response(200, json={"id": "email-1"})
+
+    monkeypatch.setattr(httpx, "post", accepted)
+    rendered = RenderedEmail(subject="Assunto", preheader="", html="<p>HTML</p>", text="Texto", shown=())
+    assert _send_price_email("pessoa@example.com", rendered, user_id="user-123") is True
+    assert calls == [
+        {
+            "from": "Wishly <alertas@example.com>",
+            "to": ["pessoa@example.com"],
+            "subject": "Assunto",
+            "html": "<p>HTML</p>",
+            "text": "Texto",
+            "headers": {"List-Unsubscribe": "<https://wishly.example/configuracoes>"},
+        }
+    ]
 
 
 def test_password_change_refuses_the_current_password_and_reads_the_account_once(client, monkeypatch):
