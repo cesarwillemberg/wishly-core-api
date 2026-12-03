@@ -167,7 +167,13 @@ def render_price_email(notices: Sequence[DropNotice], *, web_base: str) -> Rende
         content="\n".join(sections),
         more=more_html,
         reason=_e(reason),
-        settings_url=_e(settings_url),
+        label="Alerta de preço",
+        footer=(
+            f'<p class="w-muted" style="margin:8px 0 0 0;color:{colors["muted"]};">'
+            "Para parar de receber estes e-mails, desligue os alertas de preço em "
+            f'<a class="w-ink" href="{_e(settings_url)}" style="color:{colors["ink"]};text-decoration:underline;">'
+            "Configurações</a>.</p>"
+        ),
     )
     text = _text(heading, intro, groups, web, more_text, reason, settings_url)
     return RenderedEmail(subject=subject, preheader=preheader, html=document, text=text, shown=tuple(shown))

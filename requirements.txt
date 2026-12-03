@@ -11,6 +11,7 @@ SQLAlchemy==2.0.44
 alembic==1.17.2
 PyJWT==2.10.1
 argon2-cffi==25.1.0
+cryptography==51.0.0
 brotli==1.2.1
 pytest==9.2.0
 ruff==0.17.5

@@ -15,8 +15,12 @@ API = "https://api.wishly.example"
 
 
 def _auth(client, email):
-    response = client.post("/api/auth/register", json={"email": email, "password": "senha-forte"})
-    assert response.status_code == 201, response.text
+    from app import db
+    from app.auth import hash_password
+
+    db.register_user(email, hash_password("senha-forte"))
+    response = client.post("/api/auth/login", json={"email": email, "password": "senha-forte"})
+    assert response.status_code == 200, response.text
     return {"Authorization": f"Bearer {response.json()['token']}"}, response.json()["user"]
 
 

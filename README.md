@@ -17,6 +17,7 @@ The API listens on `http://127.0.0.1:47231`. Set a JWT secret before starting (a
 
 ```bash
 export JWT_SECRET=dev-only-change-me-please
+export WISHLY_PII_KEY=dev-only-change-me-please-32-chars-min
 ```
 
 | Variable | Default | |
@@ -35,6 +36,10 @@ export JWT_SECRET=dev-only-change-me-please
 | `CORS_ORIGINS` | `https://cesarwillemberg.github.io` | Comma-separated browser origins. Localhost is always allowed |
 | `WISHLY_AUTH_RATE` | `20` | Logins and sign-ups allowed per IP each minute. `0` turns the limit off |
 | `WISHLY_INVITE_RATE` | `5` | Email invitations and resends allowed per IP each minute. `0` turns the limit off |
+| `WISHLY_PII_KEY` | required | At least 32 random characters. Encrypts the CPF (AES-GCM) and keys the lookup that keeps one CPF per account. **Back it up**: without it the stored CPFs cannot be read, and changing it makes them unreadable. Separate from `JWT_SECRET` on purpose. The API refuses to start without it |
+| `WISHLY_LOGIN_FAILURES` | `10` | Wrong passwords per e-mail address in 15 minutes before sign-in for that address pauses. A right password clears the count |
+| `WISHLY_VERIFY_RATE` / `WISHLY_FORGOT_RATE` | `30` / `10` | Confirmation-code and reset-link attempts, and password-recovery requests, allowed per IP each minute. Per address, recovery sends at most 5 e-mails an hour (`WISHLY_FORGOT_EMAIL_RATE`) |
+| `WISHLY_MAIL_OUTBOX` | unset | A directory. Account e-mails (codes, links) are written there as JSON instead of being sent. For development and the e2e tests; ignored whenever `RESEND_API_KEY` and `WISHLY_EMAIL_FROM` are set |
 | `WISHLY_SCRAPE_RATE` | `30` | Product reads allowed per IP each minute |
 | `RESEND_API_KEY` | unset | Resend API key used to deliver invitation and price-alert email |
 | `WISHLY_EMAIL_FROM` | unset | Sender of every e-mail, e.g. `Wishly <nao-responda@example.com>`. Must be on a domain verified in Resend; `onboarding@resend.dev` only delivers to the Resend account's own address |
@@ -79,6 +84,16 @@ Postgres uses a small `psycopg_pool` (1–6 connections, TCP keepalives, a check
 - `GET /api/health` and `GET /api/health?db=1` (`db_ms` is the checkout plus `SELECT 1`)
 - `GET /api/debug/scrape-report?days=30` (1 to 365), only with `WISHLY_DEBUG_TOKEN` in the `x-wishly-debug` header: page reads per store domain with ok, partial, and failed counts, each failure class (`blocked`, `not_found`, `rate_limited`, `timeout`, `network`, `parse`, `exception`), proxy use, proxy successes, and the average duration. It keeps only the domain of each link, not the link. Not listed in OpenAPI
 
+## Accounts, e-mail confirmation and password recovery
+
+Sign-up is POST /api/auth/register with the full body (name, birth date, gender, CPF for Brazil, address, acceptance of the terms and privacy versions in pp/account_rules.py). It creates the account with an unconfirmed e-mail and answers `201` with a `pending_token`. That token opens only `GET/POST /api/auth/verify`, `/verify/resend` and `/verify/email`; every other route answers 401 until the 6-digit code is typed (valid 15 minutes, one use, 5 tries per code, a new code at most every 60 seconds and 5 an hour). The old body (e-mail and password only) answers `400` "Para criar uma conta, use o site do Wishly.", which is what the old app and the browser extension show.
+
+- Sign-in (`POST /api/auth/login`) takes `remember`. `true` (the default, so the app and the extension are unchanged) gives a 30-day token, `false` a 12-hour one. An unconfirmed account that sends the right password gets `403` with `detail` (text), `code: "email_not_verified"` and a fresh `pending_token`. Ten wrong passwords for one address in 15 minutes pause that address, whether or not an account exists.
+- Recovery: `POST /api/auth/password/forgot` always answers `202`. The link is `{PUBLIC_WEB_BASE}/redefinir-senha#t=...`, valid 1 hour, one use (only a digest is stored). `password/reset` changes the password, ends every session (`token_version`), confirms an e-mail still pending and sends "Senha alterada".
+- Profile: `GET/PATCH /api/me/profile` and `PUT /api/me/address`. `/api/me` stays small (`email_verified`, `profile_complete`, `pending_email`) because the web reads it on every page. The CPF is encrypted (`app/pii.py`), unique per account and returned only masked (`***.982.247-**`); setting or changing it needs the current password.
+- E-mail change: `POST /api/me/email` sends a code to the new address and changes nothing; `POST /api/me/email/confirm` swaps it and warns the old address.
+- Accounts created before migration 015 count as confirmed (`email_verified_at` takes `created_at`) and keep signing in. `profile_complete` is false for them until they fill in the data.
+- A new sign-up replaces an unconfirmed account that holds the same e-mail or CPF (when it owns no items), so nobody can keep an address or a CPF away from its owner by registering it first.
 ## Price-drop alerts
 
 Every successful price read is stored in `price_history`. When a price falls at least 1% below the last read (same currency), owners and editors get a bell notification: “{item} baixou de R$ 1.065,16 para R$ 499,90 (-53%).”
