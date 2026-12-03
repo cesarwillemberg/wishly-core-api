@@ -31,7 +31,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import Request
 
 from app import db
-from app.auth import current_user, hash_password, issue_token, jwt_secret, password_needs_rehash, verify_password
+from app import pii
+from app.account_routes import auth_payload, notify_password_changed, public_user, router as account_router
+from app.account_rules import clean_new_password
+from app.auth import current_user, hash_password, jwt_secret, remembered, verify_password
 from app.extractor import (
     NOT_FOUND_MESSAGE,
     PENDING_NAME,
@@ -45,7 +48,7 @@ from app.extractor import (
 )
 from app.email_links import email_image_url, unsubscribe_url, valid_image_link, valid_unsubscribe_link
 from app.fetch import ensure_public_url, fetch_image
-from app.limit import limit_account, limit_auth, limit_invite, limit_scrape
+from app.limit import limit_account, limit_invite, limit_scrape
 from app.mail import DropNotice, RenderedEmail, render_price_email
 from app.price_alerts import PriceDrop, bell_body, email_worthy, price_drop_from, should_email
 from app.rows import (
@@ -77,12 +80,6 @@ _scrape_cache: OrderedDict[str, tuple[float, Extracted]] = OrderedDict()
 _scrape_lock = Lock()
 _SCRAPE_TTL = 600.0
 _SCRAPE_MAX = 64
-
-
-class AuthBody(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    email: str
-    password: str
 
 
 class ListBody(BaseModel):
@@ -173,12 +170,6 @@ class ProfileBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
     display_name: str | None = None
     email_price_alerts: bool | None = None
-
-
-class EmailChange(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    email: str
-    password: str
 
 
 class PasswordChange(BaseModel):
@@ -275,14 +266,6 @@ def _clean_email(value: str) -> str:
     if not _EMAIL.match(email) or len(email) > 200:
         raise HTTPException(400, "Informe um e-mail válido.")
     return email
-
-
-def _clean_password(value: str) -> str:
-    if value is None or len(value) < 8:
-        raise HTTPException(400, "A senha precisa ter pelo menos 8 caracteres.")
-    if len(value) > 200:
-        raise HTTPException(400, "A senha é longa demais.")
-    return value
 
 
 def _short_base(request: Request) -> str:
@@ -485,23 +468,8 @@ def _claims(header: str | None) -> dict[str, str]:
     return found
 
 
-def _public_user(user: User) -> JsonObject:
-    return {
-        "id": user["id"],
-        "email": user["email"],
-        "created_at": user["created_at"],
-        "email_price_alerts": user["email_price_alerts"],
-        "display_name": user["display_name"],
-        "has_avatar": user["has_avatar"],
-        "avatar_at": user["avatar_at"],
-    }
-
-
-def _auth_payload(user: User) -> JsonObject:
-    return {
-        "token": issue_token(user["id"], user["email"], user["token_version"]),
-        "user": _public_user(user),
-    }
+_public_user = public_user
+_auth_payload = auth_payload
 
 
 _ROLE_RANK: dict[Role, int] = {"viewer": 1, "editor": 2, "owner": 3}
@@ -1034,6 +1002,8 @@ def _needs_db(request: Request) -> bool:
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     _enable_info_logs()
     jwt_secret()
+    # The CPF is stored encrypted, so a missing key must stop the start, not fail the first sign-up.
+    pii.require()
     db.migrate()
     db.open_pool()
     web = _web_dir()
@@ -1076,6 +1046,7 @@ class _JsonRoute(APIRoute):
 
 app = FastAPI(title="Wishly", lifespan=lifespan)
 app.router.route_class = _JsonRoute
+app.include_router(account_router)
 
 
 @app.middleware("http")
@@ -1336,27 +1307,6 @@ def invite_link(code: str, request: Request) -> Response:
     return Response(page, media_type="text/html; charset=utf-8")
 
 
-@app.post("/api/auth/register", status_code=201)
-def register(body: AuthBody, _: None = Depends(limit_auth)) -> JsonObject:
-    email = _clean_email(body.email)
-    password = _clean_password(body.password)
-    user = db.register_user(email, hash_password(password))
-    return _auth_payload(user)
-
-
-@app.post("/api/auth/login")
-def login(body: AuthBody, _: None = Depends(limit_auth)) -> JsonObject:
-    email = _clean_email(body.email)
-    password = _clean_password(body.password)
-    found = db.get_user_by_email(email)
-    if found is None or not verify_password(password, found["password_hash"]):
-        raise HTTPException(401, "E-mail ou senha incorretos.")
-    password_hash = found["password_hash"]
-    if password_needs_rehash(password_hash):
-        db.set_password_hash(found["id"], hash_password(password))
-    return _auth_payload(found)
-
-
 def _image_media(data: bytes) -> str | None:
     if data.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
@@ -1402,33 +1352,23 @@ def patch_me(body: ProfileBody, user: User = Depends(current_user)) -> JsonObjec
     return _public_user(stored)
 
 
-@app.post("/api/me/email")
-def change_email(body: EmailChange, user: User = Depends(current_user), _: None = Depends(limit_account)) -> JsonObject:
-    email = _clean_email(body.email)
-    _require_password(user, body.password or "")
-    if email == user["email"]:
-        raise HTTPException(400, "Esse já é o seu e-mail.")
-    try:
-        stored = db.set_user_email(user["id"], email)
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
-    if stored is None:
-        raise HTTPException(404, "Conta não encontrada.")
-    return _auth_payload(stored)
-
-
 @app.post("/api/me/password")
 def change_password(
-    body: PasswordChange, user: User = Depends(current_user), _: None = Depends(limit_account)
+    body: PasswordChange,
+    user: User = Depends(current_user),
+    authorization: str | None = Header(default=None),
+    _: None = Depends(limit_account),
 ) -> JsonObject:
     account = _require_password(user, body.current_password or "")
-    new_password = _clean_password(body.new_password)
-    if verify_password(new_password, account["password_hash"]):
+    if body.new_password and verify_password(body.new_password, account["password_hash"]):
         raise HTTPException(400, "Escolha uma senha diferente da atual.")
+    new_password = clean_new_password(body.new_password, email=user["email"])
     stored = db.replace_password(user["id"], hash_password(new_password))
     if stored is None:
         raise HTTPException(404, "Conta não encontrada.")
-    return _auth_payload(stored)
+    db.commit_request()
+    notify_password_changed(stored)
+    return _auth_payload(stored, remember=remembered(authorization))
 
 
 @app.put("/api/me/avatar")

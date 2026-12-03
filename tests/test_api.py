@@ -43,8 +43,13 @@ def _saved(client, headers, list_id, item_id):
 
 
 def _auth(client, email="ana@example.com", password="senha-forte"):
-    response = client.post("/api/auth/register", json={"email": email, "password": password})
-    assert response.status_code == 201, response.text
+    """A confirmed account made straight in the database, then signed in. The real sign-up has its own tests."""
+    from app import db
+    from app.auth import hash_password
+
+    db.register_user(email.strip().lower(), hash_password(password))
+    response = client.post("/api/auth/login", json={"email": email, "password": password})
+    assert response.status_code == 200, response.text
     token = response.json()["token"]
     return {"Authorization": f"Bearer {token}"}, response.json()["user"]
 
@@ -93,8 +98,10 @@ def test_register_login_and_reject_bad_password(client):
     assert me.json()["id"] == user["id"]
     bad = client.post("/api/auth/login", json={"email": "ana@example.com", "password": "errada-demais"})
     assert bad.status_code == 401
-    duplicate = client.post("/api/auth/register", json={"email": "Ana@example.com", "password": "senha-forte"})
-    assert duplicate.status_code == 400
+    # A client that still sends only e-mail and password (the old app, the extension) is told where to sign up.
+    short = client.post("/api/auth/register", json={"email": "Ana@example.com", "password": "senha-forte"})
+    assert short.status_code == 400
+    assert short.json()["detail"] == "Para criar uma conta, use o site do Wishly."
     assert client.get("/api/lists").status_code == 401
 
 
@@ -531,8 +538,12 @@ def test_rate_limit_blocks_repeated_login(client):
     auth_limiter.limit = 2
     auth_limiter.reset()
     try:
+        from app import db
+        from app.auth import hash_password
+
+        db.register_user("limite@example.com", hash_password("senha-forte"))
         payload = {"email": "limite@example.com", "password": "senha-forte"}
-        assert client.post("/api/auth/register", json=payload).status_code == 201
+        assert client.post("/api/auth/login", json=payload).status_code == 200
         assert client.post("/api/auth/login", json=payload).status_code == 200
         blocked = client.post("/api/auth/login", json=payload)
         assert blocked.status_code == 429
@@ -1928,16 +1939,21 @@ def test_profile_name_email_password_and_avatar(client, monkeypatch):
     assert reserved.status_code == 200
     assert reserved.json()["reserved_label"] == "Ana Souza"
 
-    clash = client.post("/api/auth/register", json={"email": "outra@example.com", "password": "senha-forte"})
-    assert clash.status_code == 201
+    _auth(client, "outra@example.com")
     taken = client.post("/api/me/email", json={"email": "outra@example.com", "password": "errada"}, headers=headers)
     assert taken.status_code == 401
     taken = client.post(
         "/api/me/email", json={"email": "outra@example.com", "password": "senha-forte"}, headers=headers
     )
     assert taken.status_code == 409
-    moved = client.post(
+    started = client.post(
         "/api/me/email", json={"email": "ana.nova@example.com", "password": "senha-forte"}, headers=headers
+    )
+    assert started.status_code == 202, started.text
+    from outbox import last_code
+
+    moved = client.post(
+        "/api/me/email/confirm", json={"code": last_code("ana.nova@example.com", "email_change-code")}, headers=headers
     )
     assert moved.status_code == 200, moved.text
     headers = {"Authorization": f"Bearer {moved.json()['token']}"}
@@ -2326,7 +2342,7 @@ def test_scrape_attempts_migration_upgrades_and_downgrades(tmp_path, monkeypatch
     tables, indexes, version, columns = state()
     assert "scrape_attempts" in tables
     assert {"ix_scrape_attempts_domain", "ix_scrape_attempts_created"} <= indexes
-    assert version == "014_price_alert_emails"
+    assert version == "015_account_profile"
     assert "url" not in columns
     assert {"domain", "trigger", "status", "kind", "proxy_used", "duration_ms", "created_at"} <= set(columns)
     command.downgrade(cfg, "011_subcategories")
@@ -2334,7 +2350,7 @@ def test_scrape_attempts_migration_upgrades_and_downgrades(tmp_path, monkeypatch
     assert "scrape_attempts" not in tables
     assert version == "011_subcategories"
     command.upgrade(cfg, "head")
-    assert state()[2] == "014_price_alert_emails"
+    assert state()[2] == "015_account_profile"
 
 
 # --- Role values and best-effort e-mail logs ---

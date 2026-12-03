@@ -33,6 +33,42 @@ class User(TypedDict):
     token_version: int
     has_avatar: bool
     avatar_at: str | None
+    full_name: str | None
+    birth_date: str | None
+    gender: str | None
+    has_cpf: bool
+    address_country: str | None
+    email_verified_at: str | None
+    terms_version: str | None
+    privacy_version: str | None
+
+    # Derived in `row_to_user`.
+    email_verified: bool
+    profile_complete: bool
+
+
+class Address(TypedDict):
+    country: str
+    postal_code: str | None
+    state: str | None
+    city: str
+    district: str | None
+    street: str
+    number: str
+    complement: str | None
+    updated_at: str
+
+
+class EmailCode(TypedDict):
+    id: str
+    user_id: str
+    purpose: Literal["signup", "email_change"]
+    email: str
+    code_digest: str
+    expires_at: str
+    attempts: int
+    consumed_at: str | None
+    created_at: str
 
 
 class StoredUser(User):

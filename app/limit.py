@@ -50,7 +50,54 @@ def _limit_from_env(name: str, default: int) -> int:
         return default
 
 
+class FailureLimiter:
+    """Counts only failures per key, and blocks the key once it has too many inside the window.
+
+    Used for sign-in by e-mail: a wrong password counts, a right one clears the count, so the owner
+    of an account is not locked out by their own good logins. The key is the e-mail address whether
+    or not an account exists, so the answer never tells the two apart.
+    """
+
+    def __init__(self, limit: int, window_seconds: float) -> None:
+        self.limit = limit
+        self.window_seconds = window_seconds
+        self._hits: dict[str, list[float]] = defaultdict(list)
+        self._lock = Lock()
+
+    def _recent(self, key: str, now: float) -> list[float]:
+        recent = [stamp for stamp in self._hits[key] if now - stamp < self.window_seconds]
+        self._hits[key] = recent
+        return recent
+
+    def blocked(self, key: str) -> bool:
+        if self.limit <= 0:
+            return False
+        with self._lock:
+            return len(self._recent(key, time.monotonic())) >= self.limit
+
+    def record(self, key: str) -> None:
+        with self._lock:
+            now = time.monotonic()
+            self._recent(key, now).append(now)
+
+    def clear(self, key: str) -> None:
+        with self._lock:
+            self._hits.pop(key, None)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+
 auth_limiter = RateLimiter(_limit_from_env("WISHLY_AUTH_RATE", 20))
+# Sign-in: 10 wrong passwords for one e-mail in 15 minutes pause that e-mail for the rest of the window.
+login_failures = FailureLimiter(_limit_from_env("WISHLY_LOGIN_FAILURES", 10), 900)
+# Confirming an e-mail or opening a reset link: the per-code try limit is in the database; this
+# one only slows a script that sweeps many accounts from one address.
+verify_limiter = RateLimiter(_limit_from_env("WISHLY_VERIFY_RATE", 30))
+forgot_limiter = RateLimiter(_limit_from_env("WISHLY_FORGOT_RATE", 10))
+# Password-reset e-mails per address: 5 an hour, silently, so the answer stays the same.
+forgot_email_limiter = RateLimiter(_limit_from_env("WISHLY_FORGOT_EMAIL_RATE", 5), 3600.0)
 scrape_limiter = RateLimiter(_limit_from_env("WISHLY_SCRAPE_RATE", 30))
 account_limiter = RateLimiter(_limit_from_env("WISHLY_ACCOUNT_RATE", 10))
 invite_limiter = RateLimiter(_limit_from_env("WISHLY_INVITE_RATE", 5))
@@ -107,6 +154,14 @@ def _enforce(limiter: RateLimiter, request: Request, bucket: str, message: str) 
 
 def limit_auth(request: Request) -> None:
     _enforce(auth_limiter, request, "auth", "Muitas tentativas de entrar. Espere um minuto e tente de novo.")
+
+
+def limit_verify(request: Request) -> None:
+    _enforce(verify_limiter, request, "verify", "Muitas tentativas seguidas. Espere um minuto e tente de novo.")
+
+
+def limit_forgot(request: Request) -> None:
+    _enforce(forgot_limiter, request, "forgot", "Muitos pedidos seguidos. Espere um minuto e tente de novo.")
 
 
 def limit_account(request: Request) -> None:

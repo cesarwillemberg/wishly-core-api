@@ -34,6 +34,10 @@ services:
         value: https://wishly-web-sigma.vercel.app
       - key: JWT_SECRET
         generateValue: true
+      # Encrypts the CPF. At least 32 random characters. Keep a copy somewhere safe: if it is lost
+      # or changed, the stored CPFs cannot be read again. The API will not start without it.
+      - key: WISHLY_PII_KEY
+        sync: false
       # Links in e-mails, short links and invites open this site.
       - key: PUBLIC_WEB_BASE
         value: https://wishly-web-sigma.vercel.app

@@ -22,10 +22,12 @@ from typing import Any, Literal, Protocol, Self
 from uuid import uuid4
 
 from app.rows import (
+    Address,
     Avatar,
     Category,
     DomainReport,
     Editor,
+    EmailCode,
     EmailInviteRow,
     InvitedList,
     InviteRole,
@@ -394,6 +396,14 @@ def row_to_user(row: Row) -> User:
         display = display.strip() or None
     version = int(row["token_version"]) if "token_version" in keys and row["token_version"] is not None else 0
     avatar_at = row["avatar_at"] if "avatar_at" in keys else None
+    full_name = row["full_name"] if "full_name" in keys else None
+    birth_date = row["birth_date"] if "birth_date" in keys else None
+    gender = row["gender"] if "gender" in keys else None
+    has_cpf = bool(row["cpf_cipher"]) if "cpf_cipher" in keys else False
+    country = row["address_country"] if "address_country" in keys else None
+    verified_at = row["email_verified_at"] if "email_verified_at" in keys else None
+    # A foreigner has no CPF, so the address country decides whether one is expected.
+    complete = bool(full_name and birth_date and gender and country and (has_cpf or country != "BR"))
     return {
         "id": row["id"],
         "email": row["email"],
@@ -403,15 +413,29 @@ def row_to_user(row: Row) -> User:
         "token_version": version,
         "has_avatar": bool(avatar_at),
         "avatar_at": avatar_at,
+        "full_name": full_name,
+        "birth_date": birth_date,
+        "gender": gender,
+        "has_cpf": has_cpf,
+        "address_country": country,
+        "email_verified_at": verified_at,
+        "terms_version": row["terms_version"] if "terms_version" in keys else None,
+        "privacy_version": row["privacy_version"] if "privacy_version" in keys else None,
+        "email_verified": bool(verified_at),
+        "profile_complete": complete,
     }
 
 
 _USER_SQL = """
 SELECT users.id, users.email, users.password_hash, users.created_at,
        users.display_name, users.token_version, users.email_price_alerts,
-       avatars.updated_at AS avatar_at
+       users.full_name, users.birth_date, users.gender, users.cpf_cipher,
+       users.email_verified_at, users.terms_version, users.privacy_version,
+       avatars.updated_at AS avatar_at,
+       addresses.country AS address_country
 FROM users
 LEFT JOIN user_avatars AS avatars ON avatars.user_id = users.id
+LEFT JOIN user_addresses AS addresses ON addresses.user_id = users.id
 """
 
 
@@ -636,18 +660,78 @@ def get_user_by_email(email: str) -> StoredUser | None:
     return StoredUser(**row_to_user(row), password_hash=row["password_hash"])
 
 
-def register_user(email: str, password_hash: str) -> User:
+def register_user(
+    email: str,
+    password_hash: str,
+    *,
+    profile: Mapping[str, Any] | None = None,
+    address: Mapping[str, Any] | None = None,
+    cpf_cipher: Callable[[str], str] | None = None,
+    cpf_lookup: str | None = None,
+    verified: bool = True,
+) -> User:
+    """Create the account, its first list and, with `profile`, the sign-up data, in one transaction.
+
+    `verified=True` (the default) keeps the old behavior for scripts and seeds: the e-mail counts as
+    confirmed. The sign-up route passes `verified=False` and the account waits for its code.
+    """
     now = utc_now()
     user_id = str(uuid4())
     list_id = str(uuid4())
+    data = profile or {}
     with connect() as conn:
+        if not verified:
+            # An account that never confirmed its e-mail must not keep the address or the CPF away
+            # from their real owner. Everything it owns cascades; one that holds items is left alone.
+            stale = conn.execute(
+                """
+                SELECT users.id FROM users
+                WHERE users.email_verified_at IS NULL
+                  AND (users.email = ? OR (users.cpf_lookup IS NOT NULL AND users.cpf_lookup = ?))
+                  AND NOT EXISTS (
+                    SELECT 1 FROM items JOIN lists ON lists.id = items.list_id WHERE lists.user_id = users.id
+                  )
+                """,
+                (email, cpf_lookup or ""),
+            ).fetchall()
+            for row in stale:
+                conn.execute("DELETE FROM users WHERE id = ?", (row["id"],))
         exists = conn.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
         if exists:
             raise ValueError("Este e-mail já tem uma conta.")
+        if cpf_lookup is not None:
+            taken = conn.execute("SELECT id FROM users WHERE cpf_lookup = ?", (cpf_lookup,)).fetchone()
+            if taken:
+                raise ValueError("Este CPF já tem uma conta.")
         conn.execute(
-            "INSERT INTO users (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
-            (user_id, email, password_hash, now),
+            """
+            INSERT INTO users (
+              id, email, password_hash, created_at, updated_at, display_name, full_name, birth_date, gender,
+              cpf_cipher, cpf_lookup, email_verified_at,
+              terms_version, terms_accepted_at, privacy_version, privacy_accepted_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user_id,
+                email,
+                password_hash,
+                now,
+                now,
+                data.get("display_name"),
+                data.get("full_name"),
+                data.get("birth_date"),
+                data.get("gender"),
+                cpf_cipher(user_id) if cpf_cipher is not None else None,
+                cpf_lookup,
+                now if verified else None,
+                data.get("terms_version"),
+                now if data.get("terms_version") else None,
+                data.get("privacy_version"),
+                now if data.get("privacy_version") else None,
+            ),
         )
+        if address is not None:
+            _write_address(conn, user_id, address, now)
         conn.execute(
             "INSERT INTO lists (id, user_id, name, share_token, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
             (list_id, user_id, "Minha lista", None, now, now),
@@ -2109,3 +2193,256 @@ def mark_notifications_read(user_id: str) -> None:
             "UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL AND deleted_at IS NULL",
             (utc_now(), user_id),
         )
+
+
+# --- Profile, address, e-mail confirmation codes and password resets (migration 015) ---
+
+
+def _write_address(conn: Connection, user_id: str, address: Mapping[str, Any], now: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO user_addresses
+          (user_id, country, postal_code, state, city, district, street, number, complement, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+          country = excluded.country,
+          postal_code = excluded.postal_code,
+          state = excluded.state,
+          city = excluded.city,
+          district = excluded.district,
+          street = excluded.street,
+          number = excluded.number,
+          complement = excluded.complement,
+          updated_at = excluded.updated_at
+        """,
+        (
+            user_id,
+            address["country"],
+            address.get("postal_code"),
+            address.get("state"),
+            address["city"],
+            address.get("district"),
+            address["street"],
+            address["number"],
+            address.get("complement"),
+            now,
+        ),
+    )
+
+
+def set_address(user_id: str, address: Mapping[str, Any]) -> User | None:
+    with connect() as conn:
+        _write_address(conn, user_id, address, utc_now())
+        conn.execute("UPDATE users SET updated_at = ? WHERE id = ?", (utc_now(), user_id))
+    return get_user(user_id)
+
+
+def get_address(user_id: str) -> Address | None:
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM user_addresses WHERE user_id = ?", (user_id,)).fetchone()
+    if row is None:
+        return None
+    return {
+        "country": row["country"],
+        "postal_code": row["postal_code"],
+        "state": row["state"],
+        "city": row["city"],
+        "district": row["district"],
+        "street": row["street"],
+        "number": row["number"],
+        "complement": row["complement"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def set_profile(
+    user_id: str,
+    *,
+    full_name: str | None = None,
+    birth_date: str | None = None,
+    gender: str | None = None,
+) -> User | None:
+    """Writes only the fields given; a None leaves the stored value alone."""
+    sets: list[str] = []
+    params: list[Any] = []
+    for column, value in (("full_name", full_name), ("birth_date", birth_date), ("gender", gender)):
+        if value is not None:
+            sets.append(f"{column} = ?")
+            params.append(value)
+    if sets:
+        with connect() as conn:
+            conn.execute(
+                f"UPDATE users SET {', '.join(sets)}, updated_at = ? WHERE id = ?", (*params, utc_now(), user_id)
+            )
+    return get_user(user_id)
+
+
+def set_cpf(user_id: str, cipher: str, lookup: str) -> User | None:
+    with connect() as conn:
+        taken = conn.execute("SELECT id FROM users WHERE cpf_lookup = ? AND id != ?", (lookup, user_id)).fetchone()
+        if taken is not None:
+            raise ValueError("Este CPF já tem uma conta.")
+        conn.execute(
+            "UPDATE users SET cpf_cipher = ?, cpf_lookup = ?, updated_at = ? WHERE id = ?",
+            (cipher, lookup, utc_now(), user_id),
+        )
+    return get_user(user_id)
+
+
+def get_cpf_cipher(user_id: str) -> str | None:
+    with connect() as conn:
+        row = conn.execute("SELECT cpf_cipher FROM users WHERE id = ?", (user_id,)).fetchone()
+    return row["cpf_cipher"] if row is not None else None
+
+
+def mark_email_verified(user_id: str) -> User | None:
+    with connect() as conn:
+        conn.execute(
+            "UPDATE users SET email_verified_at = COALESCE(email_verified_at, ?), updated_at = ? WHERE id = ?",
+            (utc_now(), utc_now(), user_id),
+        )
+    return get_user(user_id)
+
+
+def set_unverified_email(user_id: str, email: str) -> User | None:
+    """Before the first confirmation the address can still be corrected."""
+    with connect() as conn:
+        taken = conn.execute("SELECT id FROM users WHERE email = ? AND id != ?", (email, user_id)).fetchone()
+        if taken is not None:
+            raise ValueError("Este e-mail já tem uma conta.")
+        conn.execute(
+            "UPDATE users SET email = ?, updated_at = ? WHERE id = ? AND email_verified_at IS NULL",
+            (email, utc_now(), user_id),
+        )
+    return get_user(user_id)
+
+
+def _code_from_row(row: Row) -> EmailCode:
+    return {
+        "id": row["id"],
+        "user_id": row["user_id"],
+        "purpose": row["purpose"],
+        "email": row["email"],
+        "code_digest": row["code_digest"],
+        "expires_at": row["expires_at"],
+        "attempts": int(row["attempts"]),
+        "consumed_at": row["consumed_at"],
+        "created_at": row["created_at"],
+    }
+
+
+def create_email_code(
+    code_id: str,
+    user_id: str,
+    purpose: str,
+    email: str,
+    code_digest: str,
+    expires_at: str,
+) -> EmailCode:
+    """Stores a new code and retires the earlier ones for the same account and purpose."""
+    now = utc_now()
+    with connect() as conn:
+        conn.execute(
+            "UPDATE email_codes SET consumed_at = ? WHERE user_id = ? AND purpose = ? AND consumed_at IS NULL",
+            (now, user_id, purpose),
+        )
+        conn.execute(
+            """
+            INSERT INTO email_codes (id, user_id, purpose, email, code_digest, expires_at, attempts, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+            """,
+            (code_id, user_id, purpose, email, code_digest, expires_at, now),
+        )
+        row = conn.execute("SELECT * FROM email_codes WHERE id = ?", (code_id,)).fetchone()
+    return _code_from_row(row)
+
+
+def get_active_email_code(user_id: str, purpose: str) -> EmailCode | None:
+    with connect() as conn:
+        row = conn.execute(
+            """
+            SELECT * FROM email_codes
+            WHERE user_id = ? AND purpose = ? AND consumed_at IS NULL AND expires_at > ?
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (user_id, purpose, utc_now()),
+        ).fetchone()
+    return _code_from_row(row) if row is not None else None
+
+
+def email_code_activity(user_id: str, purpose: str, since: str) -> tuple[str | None, int]:
+    """(when the newest code was made, how many were made since `since`). Used to pace re-sends."""
+    with connect() as conn:
+        newest = conn.execute(
+            "SELECT MAX(created_at) AS at FROM email_codes WHERE user_id = ? AND purpose = ?",
+            (user_id, purpose),
+        ).fetchone()
+        recent = conn.execute(
+            "SELECT COUNT(*) AS n FROM email_codes WHERE user_id = ? AND purpose = ? AND created_at >= ?",
+            (user_id, purpose, since),
+        ).fetchone()
+    return (newest["at"] if newest is not None else None), _count(recent)
+
+
+def bump_code_attempt(code_id: str, maximum: int) -> bool:
+    """Counts one try before the code is compared. False when the code is spent or out of tries."""
+    with connect() as conn:
+        cursor = conn.execute(
+            "UPDATE email_codes SET attempts = attempts + 1 WHERE id = ? AND consumed_at IS NULL AND attempts < ?",
+            (code_id, maximum),
+        )
+        return cursor.rowcount > 0
+
+
+def consume_email_code(code_id: str) -> bool:
+    now = utc_now()
+    with connect() as conn:
+        cursor = conn.execute(
+            "UPDATE email_codes SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL AND expires_at > ?",
+            (now, code_id, now),
+        )
+        return cursor.rowcount > 0
+
+
+def pending_email_change(user_id: str) -> str | None:
+    code = get_active_email_code(user_id, "email_change")
+    return code["email"] if code is not None else None
+
+
+def create_password_reset(user_id: str, token_digest: str, expires_at: str) -> None:
+    now = utc_now()
+    with connect() as conn:
+        conn.execute("UPDATE password_resets SET used_at = ? WHERE user_id = ? AND used_at IS NULL", (now, user_id))
+        conn.execute(
+            """
+            INSERT INTO password_resets (id, user_id, token_digest, expires_at, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (str(uuid4()), user_id, token_digest, expires_at, now),
+        )
+
+
+def password_reset_user(token_digest: str) -> str | None:
+    """The account a reset link belongs to, while the link is unused and unexpired."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT user_id FROM password_resets WHERE token_digest = ? AND used_at IS NULL AND expires_at > ?",
+            (token_digest, utc_now()),
+        ).fetchone()
+    return row["user_id"] if row is not None else None
+
+
+def consume_password_reset(token_digest: str) -> str | None:
+    """Spends the link. Only the first caller gets the account id back."""
+    now = utc_now()
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT id, user_id FROM password_resets WHERE token_digest = ? AND used_at IS NULL AND expires_at > ?",
+            (token_digest, now),
+        ).fetchone()
+        if row is None:
+            return None
+        cursor = conn.execute(
+            "UPDATE password_resets SET used_at = ? WHERE id = ? AND used_at IS NULL", (now, row["id"])
+        )
+        return row["user_id"] if cursor.rowcount > 0 else None

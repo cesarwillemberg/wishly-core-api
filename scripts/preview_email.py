@@ -3,6 +3,7 @@
     python scripts/preview_email.py
     python scripts/preview_email.py --photo https://example.com/produto.jpg
     python scripts/preview_email.py --send voce@example.com   # needs RESEND_API_KEY and WISHLY_EMAIL_FROM
+    python scripts/preview_email.py --account                # the account e-mails (codes, recovery, security notices)
 
 Each e-mail is written twice: as sent, and with the dark theme forced (`*-dark.html`), to compare
 with the site in both themes. The data is made up; nothing reads the database.
@@ -17,6 +18,14 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from app.account_mail import (
+    AccountEmail,
+    email_change_code_email,
+    email_changed_notice_email,
+    password_changed_email,
+    password_reset_email,
+    signup_code_email,
+)
 from app.mail import DropNotice, RenderedEmail, render_price_email
 from app.price_alerts import PriceDrop
 
@@ -66,14 +75,34 @@ def _force_dark(document: str) -> str:
     return document.replace("@media (prefers-color-scheme: dark)", "@media all", 1)
 
 
+def _account_samples() -> dict[str, AccountEmail]:
+    return {
+        "account-signup-code": signup_code_email("482 913".replace(" ", ""), name="Maria", web=WEB),
+        "account-email-change-code": email_change_code_email("205731", name="Maria", web=WEB),
+        "account-email-changed": email_changed_notice_email("maria.nova@example.com", name="Maria", web=WEB),
+        "account-password-reset": password_reset_email(
+            f"{WEB}/redefinir-senha#t=exemplo-de-token", name="Maria", web=WEB
+        ),
+        "account-password-changed": password_changed_email(name="Maria", web=WEB, when="03/12/2026 às 14:32"),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--photo", help="public image URL for the cards (default: a local placeholder)")
     parser.add_argument("--send", metavar="EMAIL", help="send both e-mails to this address through Resend")
+    parser.add_argument("--account", action="store_true", help="write the account e-mails instead of the price ones")
     args = parser.parse_args()
     photo = args.photo or "data:image/svg+xml;charset=utf-8," + quote(_PLACEHOLDER)
 
     OUT.mkdir(parents=True, exist_ok=True)
+    if args.account:
+        for name, message in _account_samples().items():
+            (OUT / f"{name}.html").write_text(message.html, encoding="utf-8")
+            (OUT / f"{name}-dark.html").write_text(_force_dark(message.html), encoding="utf-8")
+            (OUT / f"{name}.txt").write_text(message.text, encoding="utf-8")
+            print(f"{name}: {message.subject}")
+        return
     rendered: dict[str, RenderedEmail] = {}
     for name, notices in _samples(photo).items():
         email = render_price_email(notices, web_base=WEB)
