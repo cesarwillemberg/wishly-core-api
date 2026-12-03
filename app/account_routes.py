@@ -228,7 +228,7 @@ class ProfileResponse(BaseModel):
     privacy_version: str | None
 
 
-class ProfileBody(BaseModel):
+class ProfileUpdate(BaseModel):
     """Only the fields sent change. A CPF change needs the current password."""
 
     model_config = ConfigDict(extra="ignore")
@@ -624,7 +624,7 @@ def get_profile(user: User = Depends(current_user)) -> JsonObject:
 
 @router.patch("/api/me/profile", response_model=ProfileResponse)
 def patch_profile(
-    body: ProfileBody, user: User = Depends(current_user), _: None = Depends(limit_account)
+    body: ProfileUpdate, user: User = Depends(current_user), _: None = Depends(limit_account)
 ) -> JsonObject:
     sent = body.model_fields_set
     full_name = rules.clean_full_name(body.full_name) if "full_name" in sent else None
