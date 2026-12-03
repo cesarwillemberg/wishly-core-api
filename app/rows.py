@@ -195,6 +195,18 @@ class PriceRecord(TypedDict):
     previous: float | None
     first: float | None
     currency: str | None
+    # The lowest earlier price and how many earlier samples there were.
+    lowest: float | None
+    samples: int
+
+
+class PriceAlertSent(TypedDict):
+    """The last price-drop e-mail one person got about one item."""
+
+    item_id: str
+    price: float
+    currency: str | None
+    sent_at: str
 
 
 class DomainReport(TypedDict):
