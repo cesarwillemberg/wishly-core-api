@@ -37,7 +37,7 @@ export JWT_SECRET=dev-only-change-me-please
 | `WISHLY_INVITE_RATE` | `5` | Email invitations and resends allowed per IP each minute. `0` turns the limit off |
 | `WISHLY_SCRAPE_RATE` | `30` | Product reads allowed per IP each minute |
 | `RESEND_API_KEY` | unset | Resend API key used to deliver invitation and price-alert email |
-| `WISHLY_EMAIL_FROM` | unset | Verified sender address used for email delivery |
+| `WISHLY_EMAIL_FROM` | unset | Sender of every e-mail, e.g. `Wishly <nao-responda@example.com>`. Must be on a domain verified in Resend; `onboarding@resend.dev` only delivers to the Resend account's own address |
 | `WISHLY_DB_POOL_MIN` | `1` | Postgres pool size. Ignored for SQLite |
 | `WISHLY_DB_POOL_MAX` | `6` | Postgres pool size. A Neon `-pooler` host in `DATABASE_URL` is used as-is; prepared statements stay off so transaction-mode pooling works |
 | `WISHLY_MIGRATE` | `1` | `0` skips `alembic upgrade` on startup. Leave it on unless the Render pre-deploy command runs the upgrade |
@@ -88,9 +88,13 @@ People with `email_price_alerts` on also get an e-mail, through Resend, when the
 - “Atualizar preço” sends a one-item e-mail right away.
 - The daily `POST /api/cron/check-prices` collects every drop of the run and sends one summary per person at the end (up to 10 items; the rest are counted in an “E mais N” line).
 
-The rules are in `app/price_alerts.py`, the e-mail in `app/mail.py` and `app/email_templates/` (HTML tables with inline styles, plain text alongside, `List-Unsubscribe` pointing to `/configuracoes`). Colors come from `app/email_templates/palette.py`, a copy of the tokens in `wishly-web/app/globals.css`: change them together. Fraunces and Outfit load from Google Fonts where the mail program allows it, with Georgia and the system font otherwise.
+The rules are in `app/price_alerts.py`, the e-mail in `app/mail.py` and `app/email_templates/` (HTML tables with inline styles, plain text alongside). Colors come from `app/email_templates/palette.py`, a copy of the tokens in `wishly-web/app/globals.css`: change them together. Fraunces and Outfit load from Google Fonts where the mail program allows it, with Georgia and the system font otherwise.
 
 The photo comes from `GET /api/email/items/{id}/image?v=…&sig=…` on `PUBLIC_SHORT_BASE`: no session, a link signed with a key derived from `JWT_SECRET` and bound to that item and that photo address. A new photo or a deleted item ends the link, and every refusal is the same 404. Without `PUBLIC_SHORT_BASE` the e-mail goes without photos. Not listed in OpenAPI.
+
+One-click unsubscribe (RFC 8058): each price e-mail carries `List-Unsubscribe: <{PUBLIC_SHORT_BASE}/api/email/unsubscribe?u=…&sig=…>` and `List-Unsubscribe-Post: List-Unsubscribe=One-Click`. The link is signed for that account with its own key derived from `JWT_SECRET`. `POST` turns `email_price_alerts` off with no session (that is what Gmail and Yahoo send) and answers 200; `GET` changes nothing, because mail scanners open links, and shows a page whose button posts. A bad signature or unknown account gets the same 404. Without `PUBLIC_SHORT_BASE` the header points to `/configuracoes` and there is no one-click. Not listed in OpenAPI.
+
+Every request to Resend for a price e-mail carries an `Idempotency-Key` (`price-alert/{user_id}/{hash of the e-mail}`), so the same e-mail retried within 24 hours is not delivered twice. Invitations need none: each send carries a new invite token. Refusals are logged with the HTTP status and Resend's error `name` (a 403 usually means `WISHLY_EMAIL_FROM` is not on a verified domain), never with the address or Resend's message.
 
 `python scripts/preview_email.py` writes sample e-mails to `data/email-preview/` (also with the dark theme forced). `--photo URL` uses a real image and `--send you@example.com` sends them through Resend.
 

@@ -41,9 +41,12 @@ def shop(client, monkeypatch):
             final_url=url,
         )
 
+    requests: list[dict] = []
+
     def fake_post(url, **kwargs):
         assert url == "https://api.resend.com/emails"
         sent.append(kwargs["json"])
+        requests.append(kwargs["headers"])
         return httpx.Response(status["code"], json={"id": "e"})
 
     monkeypatch.setattr("app.main.extract_product", fake_extract)
@@ -61,6 +64,7 @@ def shop(client, monkeypatch):
         def __init__(self):
             self.prices = prices
             self.sent = sent
+            self.requests = requests
             self.status = status
             self.headers = headers
             self.user = user
@@ -95,7 +99,8 @@ def test_daily_check_sends_one_summary_with_every_drop(shop):
     email = shop.sent[0]
     assert email["to"] == ["alerta@example.com"]
     assert email["subject"] == "3 itens baixaram de preço"
-    assert email["headers"] == {"List-Unsubscribe": f"<{WEB}/configuracoes>"}
+    assert email["headers"]["List-Unsubscribe"].startswith(f"<{API}/api/email/unsubscribe?u={shop.user['id']}&sig=")
+    assert email["headers"]["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
     html = email["html"]
     assert html.index("Sofa") < html.index("Fone") < html.index("R$ 80,00")
     assert f"{WEB}/list/{shop.list_id}" in html
@@ -227,6 +232,102 @@ def test_email_photo_route_is_not_in_openapi(client):
     from app.main import app
 
     assert not any(path.startswith("/api/email") for path in app.openapi()["paths"])
+
+
+def _unsubscribe_path(shop):
+    link = shop.sent[-1]["headers"]["List-Unsubscribe"].strip("<>")
+    assert link.startswith(API)
+    return link[len(API) :]
+
+
+def _alerts_on(client, shop):
+    return client.get("/api/me", headers=shop.headers).json()["email_price_alerts"]
+
+
+def test_one_click_unsubscribe_turns_price_emails_off(shop, client):
+    tv, tv_url = shop.add("TV", 100)
+    shop.prices[tv_url] = 80
+    shop.check()
+    path = _unsubscribe_path(shop)
+
+    # Opening the link (a mail scanner, or the person) changes nothing.
+    page = client.get(path)
+    assert page.status_code == 200
+    assert "Parar os e-mails" in page.text
+    assert 'method="post"' in page.text
+    assert page.headers["cache-control"] == "no-store"
+    assert _alerts_on(client, shop) is True
+
+    # What Gmail and Yahoo send (RFC 8058): a form post, no session.
+    done = client.post(
+        path, content="List-Unsubscribe=One-Click", headers={"Content-Type": "application/x-www-form-urlencoded"}
+    )
+    assert done.status_code == 200
+    assert "Você não vai mais receber alertas de preço por e-mail" in done.text
+    assert _alerts_on(client, shop) is False
+    assert client.post(path).status_code == 200
+
+    shop.prices[tv_url] = 90
+    shop.check()
+    shop.prices[tv_url] = 50
+    shop.check()
+    assert len(shop.sent) == 1
+    assert "TV baixou de R$ 90,00 para R$ 50,00 (-44%)." in shop.bells()
+
+
+def test_unsubscribe_link_works_only_for_its_account(shop, client):
+    tv, tv_url = shop.add("TV", 100)
+    shop.prices[tv_url] = 80
+    shop.check()
+    path = _unsubscribe_path(shop)
+    other_headers, other = _auth(client, "outra@example.com")
+
+    forged = path.replace(shop.user["id"], other["id"])
+    tampered = path[:-1] + ("0" if path[-1] != "0" else "1")
+    for bad in (forged, tampered, "/api/email/unsubscribe", f"/api/email/unsubscribe?u={other['id']}"):
+        assert client.get(bad).status_code == 404
+        assert client.post(bad).status_code == 404
+    assert client.get("/api/me", headers=other_headers).json()["email_price_alerts"] is True
+    assert _alerts_on(client, shop) is True
+
+    # The photo signature does not open the unsubscribe link, nor the other way round.
+    match = re.search(r'<img src="([^"]+)"', shop.sent[0]["html"])
+    assert match is not None
+    photo = unescape(match.group(1))
+    photo_sig = photo.rsplit("sig=", 1)[1]
+    assert client.post(f"/api/email/unsubscribe?u={shop.user['id']}&sig={photo_sig}").status_code == 404
+
+
+def test_without_short_base_the_unsubscribe_header_points_to_settings(shop, monkeypatch):
+    monkeypatch.delenv("PUBLIC_SHORT_BASE")
+    tv, tv_url = shop.add("TV", 100)
+    shop.prices[tv_url] = 80
+    shop.check()
+    assert shop.sent[0]["headers"] == {"List-Unsubscribe": f"<{WEB}/configuracoes>"}
+
+
+def test_price_email_carries_an_idempotency_key_bound_to_its_content(shop):
+    tv, tv_url = shop.add("TV", 100)
+    sofa, sofa_url = shop.add("Sofa", 200)
+    shop.prices[tv_url] = 80
+    shop.check()
+    shop.prices[sofa_url] = 150
+    shop.check()
+    first, second = (headers["Idempotency-Key"] for headers in shop.requests)
+    assert first.startswith(f"price-alert/{shop.user['id']}/")
+    assert len(first) <= 256
+    assert first != second
+    assert shop.requests[0]["Authorization"] == "Bearer test-resend-key"
+
+
+def test_a_refused_email_logs_the_reason_but_not_the_address(shop, caplog):
+    tv, tv_url = shop.add("TV", 100)
+    shop.status["code"] = 403
+    shop.prices[tv_url] = 80
+    with caplog.at_level("INFO"):
+        shop.check()
+    assert f"price email failed user={shop.user['id']} http=403" in caplog.text
+    assert "alerta@example.com" not in caplog.text
 
 
 def test_deleting_an_item_removes_its_email_record(shop, client):

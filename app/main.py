@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
 from typing import Annotated, Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.datastructures import Default, DefaultPlaceholder
@@ -43,7 +43,7 @@ from app.extractor import (
     is_block_title,
     store_name,
 )
-from app.email_links import email_image_url, valid_image_link
+from app.email_links import email_image_url, unsubscribe_url, valid_image_link, valid_unsubscribe_link
 from app.fetch import ensure_public_url, fetch_image
 from app.limit import limit_account, limit_auth, limit_invite, limit_scrape
 from app.mail import DropNotice, RenderedEmail, render_price_email
@@ -870,33 +870,59 @@ def _deliver_price_emails(pending: list[PendingPriceEmail]) -> int:
     return sent
 
 
+_RESEND_ERROR_NAME = re.compile(r"[a-z_]{1,64}")
+
+
+def _resend_error_name(response: Any) -> str:
+    """Resend's error type (`validation_error`, ...). Never its message, which can quote addresses."""
+    try:
+        name = response.json().get("name")
+    except Exception:
+        return "-"
+    return name if isinstance(name, str) and _RESEND_ERROR_NAME.fullmatch(name) else "-"
+
+
+def _price_email_headers(user_id: str) -> dict[str, str]:
+    one_click = unsubscribe_url(user_id)
+    if one_click is None:
+        return {"List-Unsubscribe": f"<{_web_base()}/configuracoes>"}
+    return {"List-Unsubscribe": f"<{one_click}>", "List-Unsubscribe-Post": "List-Unsubscribe=One-Click"}
+
+
 def _send_price_email(email: str, rendered: RenderedEmail, *, user_id: str) -> bool:
     """Best effort. Logs carry the account id, never the address. True only when Resend accepted it."""
     key = (os.environ.get("RESEND_API_KEY") or "").strip()
     sender = (os.environ.get("WISHLY_EMAIL_FROM") or "").strip()
     if not key or not sender:
         return False
+    payload = {
+        "from": sender,
+        "to": [email],
+        "subject": rendered.subject,
+        "html": rendered.html,
+        "text": rendered.text,
+        "headers": _price_email_headers(user_id),
+    }
+    # The same e-mail sent again within 24 hours (a retry after a timeout Resend had in fact
+    # accepted) gets Resend's first answer instead of a second copy. A different e-mail has a
+    # different key, so it is never mistaken for a repeat.
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:32]
     try:
         import httpx
 
         response = httpx.post(
             "https://api.resend.com/emails",
-            headers={"Authorization": f"Bearer {key}"},
-            json={
-                "from": sender,
-                "to": [email],
-                "subject": rendered.subject,
-                "html": rendered.html,
-                "text": rendered.text,
-                "headers": {"List-Unsubscribe": f"<{_web_base()}/configuracoes>"},
-            },
+            headers={"Authorization": f"Bearer {key}", "Idempotency-Key": f"price-alert/{user_id}/{digest}"},
+            json=payload,
             timeout=10,
         )
     except Exception as exc:
         logger.info("price email failed user=%s err=%s", user_id, type(exc).__name__)
         return False
     if not 200 <= response.status_code < 300:
-        logger.info("price email failed user=%s http=%s", user_id, response.status_code)
+        logger.info(
+            "price email failed user=%s http=%s name=%s", user_id, response.status_code, _resend_error_name(response)
+        )
         return False
     return True
 
@@ -930,8 +956,11 @@ def _send_invitation_email(email: str, *, list_name: str, role: InviteRole, toke
             timeout=10,
         )
     except httpx.HTTPError as exc:
+        logger.info("invite email failed err=%s", type(exc).__name__)
         raise InviteEmailDeliveryError("Invitation email provider request failed.") from exc
     if not 200 <= response.status_code < 300:
+        # A 403 here usually means WISHLY_EMAIL_FROM is not on a domain verified in Resend.
+        logger.info("invite email failed http=%s name=%s", response.status_code, _resend_error_name(response))
         raise InviteEmailDeliveryError("Invitation email provider rejected the request.")
 
 
@@ -2198,6 +2227,71 @@ def email_item_image(item_id: str, v: str = "", sig: str = "") -> Response:
         return _image_response(item)
     except HTTPException as exc:
         raise HTTPException(404, "Imagem indisponível.") from exc
+
+
+def _unsubscribe_page(title: str, body: str, *, status_code: int = 200) -> Response:
+    settings = html.escape(f"{_web_base()}/configuracoes", quote=True)
+    page = f"""<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{html.escape(title)} — Wishly</title>
+<style>
+body{{font-family:system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1.25rem;line-height:1.5;color:#1f1a17}}
+button{{font:inherit;padding:.6rem 1.1rem;border-radius:.5rem;border:0;background:#1f1a17;color:#fff;cursor:pointer}}
+a{{color:inherit}}
+</style>
+</head>
+<body>
+<h1>{html.escape(title)}</h1>
+{body}
+<p><a href="{settings}">Abrir Configurações</a></p>
+</body>
+</html>"""
+    return Response(
+        page,
+        status_code=status_code,
+        media_type="text/html; charset=utf-8",
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+    )
+
+
+def _unsubscribe_unavailable() -> Response:
+    return _unsubscribe_page(
+        "Link indisponível",
+        "<p>Esse link não está mais disponível. Você pode desligar os alertas de preço em Configurações.</p>",
+        status_code=404,
+    )
+
+
+@app.get("/api/email/unsubscribe", include_in_schema=False)
+def email_unsubscribe_page(u: str = "", sig: str = "") -> Response:
+    # Opening the link changes nothing, because mail scanners open every link in an e-mail.
+    # The button posts to the same address, which is also where one-click unsubscribe posts.
+    if not valid_unsubscribe_link(u, sig) or db.get_user(u) is None:
+        return _unsubscribe_unavailable()
+    action = html.escape(f"/api/email/unsubscribe?{urlencode({'u': u, 'sig': sig})}", quote=True)
+    return _unsubscribe_page(
+        "Parar os alertas de preço por e-mail",
+        "<p>Você vai deixar de receber e-mails quando um item da sua lista baixar de preço. "
+        "Os avisos no sino do Wishly continuam.</p>"
+        f'<form method="post" action="{action}"><button type="submit">Parar os e-mails</button></form>',
+    )
+
+
+@app.post("/api/email/unsubscribe", include_in_schema=False)
+def email_unsubscribe(u: str = "", sig: str = "") -> Response:
+    # RFC 8058 one-click unsubscribe: the mail program posts here with no session. The signed
+    # link is the only proof needed, and the only thing it can do is turn price e-mails off.
+    if not valid_unsubscribe_link(u, sig) or db.set_email_price_alerts(u, False) is None:
+        return _unsubscribe_unavailable()
+    return _unsubscribe_page(
+        "Pronto",
+        "<p>Você não vai mais receber alertas de preço por e-mail. Os avisos no sino do Wishly continuam. "
+        "Para voltar a receber, ligue os alertas em Configurações.</p>",
+    )
 
 
 def _image_response(item: Item) -> Response:
