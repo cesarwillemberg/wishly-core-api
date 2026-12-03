@@ -29,12 +29,14 @@ services:
         fromDatabase:
           name: lista-desejos-db
           property: connectionString
+      # The web site on Vercel. The API always adds the old GitHub Pages origin on its own.
       - key: CORS_ORIGINS
-        value: https://cesarwillemberg.github.io
+        value: https://wishly-web-sigma.vercel.app
       - key: JWT_SECRET
         generateValue: true
+      # Links in e-mails, short links and invites open this site.
       - key: PUBLIC_WEB_BASE
-        value: https://cesarwillemberg.github.io/wishly-mobile
+        value: https://wishly-web-sigma.vercel.app
       - key: PUBLIC_SHORT_BASE
         value: https://lista-desejos-backend.onrender.com
       - key: ANDROID_PACKAGE
@@ -45,6 +47,13 @@ services:
         value: TEAMID.com.wishly.app
       # Same value as WISHLY_BFF_SECRET on the web site (Vercel). Lets rate limits see the real visitor IP.
       - key: WISHLY_BFF_SECRET
+        sync: false
+      # Resend. Both are needed, or invitations fail with 502 and price e-mails are skipped.
+      # WISHLY_EMAIL_FROM must be on a domain verified in Resend, e.g. "Wishly <nao-responda@example.com>";
+      # onboarding@resend.dev only delivers to the Resend account's own address.
+      - key: RESEND_API_KEY
+        sync: false
+      - key: WISHLY_EMAIL_FROM
         sync: false
       # Optional ScraperAPI key. Used only after a direct read is blocked or rate limited.
       # Tuning, all optional: SCRAPER_API_PARAMS (e.g. premium=true), SCRAPER_API_MAX_COST

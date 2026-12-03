@@ -1369,6 +1369,7 @@ def test_email_invite_delivery_failure_is_recoverable_and_rate_limited(client, m
         old_digest = conn.execute("SELECT token_digest FROM email_invites WHERE id = ?", (invite["id"],)).fetchone()[
             "token_digest"
         ]
+    assert "invite email failed http=503 name=-" in caplog.text
     assert "failure@example.com" not in caplog.text
     assert "provider-secret-response" not in caplog.text
     assert old_digest not in caplog.text
