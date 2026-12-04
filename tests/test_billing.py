@@ -174,7 +174,17 @@ def test_offers_come_from_the_stripe_prices(client, stripe):
     assert len([call for call in stripe.calls if call[1].startswith("/prices/")]) == 4
 
 
-def test_checkout_opens_a_hosted_page_by_card_or_pix_automatico(client, stripe):
+def test_plus_checkout_is_card_only_unless_pix_automatico_is_on(client, stripe):
+    headers, _user = _auth(client)
+    assert client.post("/api/billing/checkout", json={"kind": "plus_monthly"}, headers=headers).status_code == 200
+    [sent] = stripe.posted("/checkout/sessions")
+    assert sent["payment_method_types[0]"] == "card"
+    assert "payment_method_types[1]" not in sent
+    assert not [key for key in sent if key.startswith("payment_method_options")]
+
+
+def test_checkout_opens_a_hosted_page_by_card_or_pix_automatico(client, stripe, monkeypatch):
+    monkeypatch.setenv("STRIPE_PIX_AUTOMATICO", "1")
     headers, user = _auth(client)
     response = client.post("/api/billing/checkout", json={"kind": "plus_yearly"}, headers=headers)
     assert response.status_code == 200, response.text

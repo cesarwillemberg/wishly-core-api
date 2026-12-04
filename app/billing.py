@@ -2,7 +2,8 @@
 
 Calls go through httpx (already a dependency) with the API version pinned, so the request and
 answer shapes do not change when the Stripe account's default version moves. Pix Automático
-(`payment_method_options.pix.mandate_options`) needs 2026-04-22.dahlia or later.
+(`payment_method_options.pix.mandate_options`) needs 2026-04-22.dahlia or later, and is only sent
+with `STRIPE_PIX_AUTOMATICO=1`: Brazilian Stripe accounts do not offer it.
 
 Tests replace `request` (or the functions built on it); nothing here touches the database.
 """
@@ -72,6 +73,13 @@ def price_id(kind: str) -> str | None:
     name = _PRICE_ENV.get(kind)
     value = (os.environ.get(name) or "").strip() if name else ""
     return value or None
+
+
+def pix_automatico() -> bool:
+    """Whether subscriptions offer Pix Automático. Off by default: Stripe accounts based in Brazil
+    take Pix only for one-off payments (support.stripe.com, "How to enable Pix as a payment method
+    in Brazil?"). Passes always offer Pix."""
+    return (os.environ.get("STRIPE_PIX_AUTOMATICO") or "").strip() == "1"
 
 
 def pix_schedule(kind: str) -> str:
@@ -197,7 +205,8 @@ def create_subscription_checkout(
     success_url: str,
     cancel_url: str,
 ) -> JsonObject:
-    """A hosted Checkout page for Wishly Plus, by card or Pix Automático."""
+    """A hosted Checkout page for Wishly Plus, by card, and by Pix Automático where the account has it."""
+    automatico = pix_automatico()
     return request(
         "POST",
         "/checkout/sessions",
@@ -206,18 +215,22 @@ def create_subscription_checkout(
             "customer": customer,
             "client_reference_id": user_id,
             "line_items": [{"price": price, "quantity": 1}],
-            "payment_method_types": ["card", "pix"],
-            "payment_method_options": {
-                "pix": {
-                    "mandate_options": {
-                        "amount": amount_cents,
-                        "amount_type": "maximum",
-                        "currency": "brl",
-                        "payment_schedule": pix_schedule(kind),
-                        "reference": "Wishly Plus",
+            "payment_method_types": ["card", "pix"] if automatico else ["card"],
+            "payment_method_options": (
+                {
+                    "pix": {
+                        "mandate_options": {
+                            "amount": amount_cents,
+                            "amount_type": "maximum",
+                            "currency": "brl",
+                            "payment_schedule": pix_schedule(kind),
+                            "reference": "Wishly Plus",
+                        }
                     }
                 }
-            },
+                if automatico
+                else None
+            ),
             "metadata": {"user_id": user_id, "kind": kind},
             "subscription_data": {"metadata": {"user_id": user_id, "kind": kind}},
             "locale": "pt-BR",
