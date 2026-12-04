@@ -243,3 +243,160 @@ def test_billing_routes_publish_their_models():
         schema = paths[path][method]["responses"]["200"]["content"]["application/json"]["schema"]
         assert schema == {"$ref": f"#/components/schemas/{model}"}
     assert json.dumps(paths).count("/api/billing/webhook") == 0
+
+
+# --- Webhooks and the return from Checkout ---
+
+DAY = 86_400
+
+
+def _subscription(fake, sub_id="sub_1", status="active", customer="cus_123", user_id=None, days=30):
+    now = int(datetime.now(timezone.utc).timestamp())
+    fake.subscriptions[sub_id] = {
+        "id": sub_id,
+        "customer": customer,
+        "status": status,
+        "metadata": {"user_id": user_id} if user_id else {},
+        "items": {"data": [{"current_period_start": now - DAY, "current_period_end": now + days * DAY}]},
+    }
+    return fake.subscriptions[sub_id]
+
+
+def _send(client, event, secret="whsec_test_fake", signature=None):
+    payload = json.dumps(event).encode()
+    header = signature or billing.sign_webhook(payload, secret, int(datetime.now(timezone.utc).timestamp()))
+    return client.post(
+        "/api/billing/webhook",
+        content=payload,
+        headers={"stripe-signature": header, "content-type": "application/json"},
+    )
+
+
+def _event(event_id, kind, source):
+    return {"id": event_id, "type": kind, "data": {"object": source}}
+
+
+def _completed(user_id, sub_id="sub_1", customer="cus_123"):
+    return {
+        "id": "cs_1",
+        "mode": "subscription",
+        "client_reference_id": user_id,
+        "customer": customer,
+        "subscription": sub_id,
+        "status": "complete",
+    }
+
+
+def test_a_completed_checkout_turns_plus_on(client, stripe):
+    headers, user = _auth(client)
+    _subscription(stripe)
+    response = _send(client, _event("evt_1", "checkout.session.completed", _completed(user["id"])))
+    assert response.status_code == 200, response.text
+    stored = _stored(user["id"])
+    assert stored["stripe_customer_id"] == "cus_123"
+    assert stored["stripe_subscription_id"] == "sub_1" and stored["plus_status"] == "active"
+    assert plans.is_plus(stored)
+    assert client.get("/api/me", headers=headers).json()["plan"] == "plus"
+
+
+def test_a_repeated_event_is_applied_once(client, stripe):
+    _headers, user = _auth(client)
+    _subscription(stripe)
+    event = _event("evt_1", "checkout.session.completed", _completed(user["id"]))
+    assert _send(client, event).status_code == 200
+    reads = len([call for call in stripe.calls if call[1] == "/subscriptions/sub_1"])
+    again = _send(client, event)
+    assert again.status_code == 200 and again.json() == {"received": True, "duplicate": True}
+    assert len([call for call in stripe.calls if call[1] == "/subscriptions/sub_1"]) == reads
+
+
+def test_bad_signatures_and_a_missing_secret_are_refused(client, stripe, monkeypatch):
+    event = _event("evt_1", "customer.subscription.updated", {"id": "sub_1"})
+    assert _send(client, event, secret="whsec_wrong").status_code == 400
+    assert _send(client, event, signature="t=1,v1=abc").status_code == 400
+    monkeypatch.delenv("STRIPE_WEBHOOK_SECRET")
+    assert _send(client, event).status_code == 404
+
+
+def test_cancelling_ends_plus_and_records_when(client, stripe):
+    _headers, user = _auth(client)
+    _subscription(stripe)
+    _send(client, _event("evt_1", "checkout.session.completed", _completed(user["id"])))
+    _subscription(stripe, status="canceled")
+    assert _send(client, _event("evt_2", "customer.subscription.deleted", {"id": "sub_1"})).status_code == 200
+    stored = _stored(user["id"])
+    assert stored["plus_status"] == "canceled" and stored["plus_until"] is None
+    assert stored["plus_ended_at"] is not None
+    assert not plans.is_plus(stored)
+
+
+def test_events_out_of_order_keep_the_current_state(client, stripe):
+    _headers, user = _auth(client)
+    _subscription(stripe, status="canceled")
+    stripe.subscriptions["sub_1"]["metadata"] = {"user_id": user["id"]}
+    # A late "updated" event arrives after the subscription was canceled: Stripe's answer wins.
+    _send(client, _event("evt_9", "customer.subscription.updated", {"id": "sub_1", "status": "active"}))
+    stored = _stored(user["id"])
+    assert stored["plus_status"] == "canceled" and not plans.is_plus(stored)
+
+
+def test_a_failed_renewal_keeps_plus_for_a_few_days(client, stripe):
+    _headers, user = _auth(client)
+    _subscription(stripe)
+    _send(client, _event("evt_1", "checkout.session.completed", _completed(user["id"])))
+    _subscription(stripe, status="past_due")
+    invoice = {"id": "in_1", "parent": {"subscription_details": {"subscription": "sub_1"}}}
+    assert _send(client, _event("evt_2", "invoice.payment_failed", invoice)).status_code == 200
+    stored = _stored(user["id"])
+    assert stored["plus_status"] == "past_due" and plans.is_plus(stored)
+
+
+def test_an_old_subscription_ending_does_not_end_the_new_one(client, stripe):
+    _headers, user = _auth(client)
+    _subscription(stripe, sub_id="sub_new")
+    _send(client, _event("evt_1", "checkout.session.completed", _completed(user["id"], sub_id="sub_new")))
+    _subscription(stripe, sub_id="sub_old", status="canceled")
+    _send(client, _event("evt_2", "customer.subscription.deleted", {"id": "sub_old"}))
+    stored = _stored(user["id"])
+    assert stored["stripe_subscription_id"] == "sub_new" and plans.is_plus(stored)
+
+
+def test_stripe_down_during_an_event_asks_for_a_retry(client, stripe):
+    _headers, user = _auth(client)
+    event = _event("evt_1", "checkout.session.completed", _completed(user["id"]))
+    stripe.fail.add("/subscriptions/sub_1")
+    assert _send(client, event).status_code == 503
+    stripe.fail.clear()
+    _subscription(stripe)
+    # The first attempt rolled back, so the retry is not a duplicate.
+    assert _send(client, event).json() == {"received": True}
+    assert plans.is_plus(_stored(user["id"]))
+
+
+def test_back_from_checkout_the_site_asks_stripe_directly(client, stripe):
+    headers, user = _auth(client)
+    _subscription(stripe)
+    stripe.sessions["cs_1"] = _completed(user["id"])
+    synced = client.post("/api/billing/sync", json={"session_id": "cs_1"}, headers=headers)
+    assert synced.status_code == 200, synced.text
+    assert synced.json()["pending"] is False
+    assert synced.json()["plan"]["plan"] == "plus"
+    assert _stored(user["id"])["stripe_customer_id"] == "cus_123"
+
+
+def test_sync_waits_for_a_pix_that_has_not_settled(client, stripe):
+    headers, user = _auth(client)
+    _subscription(stripe, status="incomplete")
+    stripe.sessions["cs_1"] = _completed(user["id"])
+    synced = client.post("/api/billing/sync", json={"session_id": "cs_1"}, headers=headers)
+    assert synced.status_code == 200
+    assert synced.json()["pending"] is True and synced.json()["plan"]["plan"] == "free"
+
+
+def test_sync_only_reads_the_account_own_session(client, stripe):
+    headers, _user = _auth(client)
+    _other_headers, other = _auth(client, "bia@example.com")
+    stripe.sessions["cs_1"] = _completed(other["id"])
+    for session_id in ("cs_1", "cs_unknown", "not-a-session", ""):
+        refused = client.post("/api/billing/sync", json={"session_id": session_id}, headers=headers)
+        assert refused.status_code == 404, session_id
