@@ -27,7 +27,7 @@ from app.account_mail import send_account_email
 from app.account_routes import clean_email, web_base
 from app.santa_links import santa_image_path
 from app.santa_mail import drawn_email, personal_link_email
-from app.auth import current_user
+from app.auth import current_user, optional_account
 from app.limit import limit_santa_create, limit_santa_email, limit_santa_join
 from app.rows import SantaGroup, SantaParticipant, SantaWish, User
 from app.santa_draw import MIN_PEOPLE, DrawError
@@ -220,6 +220,8 @@ class MeResponse(BaseModel):
     seen_previous_version: bool
     # Only after the draw: the person this participant gives a gift to.
     receiver: ReceiverInfo | None
+    # Came in through the Wishly session (the organizer taking part), not a personal link.
+    via_account: bool
 
 
 class WishBody(BaseModel):
@@ -576,8 +578,16 @@ def token_digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def participant_for(group: SantaGroup, token: str | None) -> SantaParticipant:
-    """The participant holding `token` in this group. Anything else is the same 403."""
+def participant_for(group: SantaGroup, token: str | None, account: User | None = None) -> SantaParticipant:
+    """The participant holding `token` in this group, or else the one tied to `account`.
+
+    A token always wins: the public BFF sends only the token and the signed-in BFF only the session.
+    Anything else is the same 403.
+    """
+    if not token and account is not None:
+        tied = santa_db.participant_by_account(group["id"], account["id"])
+        if tied is not None:
+            return tied
     if not token or len(token) > 200:
         raise HTTPException(403, _RELEASED)
     digest = token_digest(token)
@@ -662,6 +672,8 @@ def me_payload(group: SantaGroup, person: SantaParticipant) -> JsonObject:
         "group": public_view(group),
         "viewed": drawn and person["viewed_version"] == version,
         "seen_previous_version": drawn and 0 < person["viewed_version"] < version,
+        # A person tied to an account has no token: they always come in through the session.
+        "via_account": person["user_id"] is not None,
         "receiver": receiver,
     }
 
@@ -699,15 +711,19 @@ def join_group(slug: str, body: JoinBody, _: None = Depends(limit_santa_join)) -
 
 
 @router.get("/api/secret-santa/{slug}/me", response_model=MeResponse)
-def my_view(slug: str, x_participant_token: str | None = Header(default=None)) -> JsonObject:
+def my_view(
+    slug: str, x_participant_token: str | None = Header(default=None), account: User | None = Depends(optional_account)
+) -> JsonObject:
     group = public_group(slug)
-    return me_payload(group, participant_for(group, x_participant_token))
+    return me_payload(group, participant_for(group, x_participant_token, account))
 
 
 @router.post("/api/secret-santa/{slug}/me/viewed", response_model=MeResponse)
-def mark_viewed(slug: str, x_participant_token: str | None = Header(default=None)) -> JsonObject:
+def mark_viewed(
+    slug: str, x_participant_token: str | None = Header(default=None), account: User | None = Depends(optional_account)
+) -> JsonObject:
     group = public_group(slug)
-    person = participant_for(group, x_participant_token)
+    person = participant_for(group, x_participant_token, account)
     if group["status"] != "drawn":
         raise HTTPException(409, "O sorteio ainda não saiu.")
     santa_db.mark_viewed(person["id"], group["draw_version"])
@@ -727,14 +743,21 @@ def _my_wish(person: SantaParticipant, wish_id: str) -> SantaWish:
 
 
 @router.get("/api/secret-santa/{slug}/me/wishes", response_model=WishListResponse)
-def list_wishes(slug: str, x_participant_token: str | None = Header(default=None)) -> JsonObject:
-    person = participant_for(public_group(slug), x_participant_token)
+def list_wishes(
+    slug: str, x_participant_token: str | None = Header(default=None), account: User | None = Depends(optional_account)
+) -> JsonObject:
+    person = participant_for(public_group(slug), x_participant_token, account)
     return {"wishes": wishes_of(person)}
 
 
 @router.post("/api/secret-santa/{slug}/me/wishes", status_code=201, response_model=WishListResponse)
-def add_wish(slug: str, body: WishBody, x_participant_token: str | None = Header(default=None)) -> JsonObject:
-    person = participant_for(public_group(slug), x_participant_token)
+def add_wish(
+    slug: str,
+    body: WishBody,
+    x_participant_token: str | None = Header(default=None),
+    account: User | None = Depends(optional_account),
+) -> JsonObject:
+    person = participant_for(public_group(slug), x_participant_token, account)
     title = rules.clean_wish_title(body.title)
     url = rules.clean_wish_url(body.url)
     price = rules.clean_wish_price(body.price_cents)
@@ -746,9 +769,13 @@ def add_wish(slug: str, body: WishBody, x_participant_token: str | None = Header
 
 @router.patch("/api/secret-santa/{slug}/me/wishes/{wish_id}", response_model=WishListResponse)
 def update_wish(
-    slug: str, wish_id: str, body: WishBody, x_participant_token: str | None = Header(default=None)
+    slug: str,
+    wish_id: str,
+    body: WishBody,
+    x_participant_token: str | None = Header(default=None),
+    account: User | None = Depends(optional_account),
 ) -> JsonObject:
-    person = participant_for(public_group(slug), x_participant_token)
+    person = participant_for(public_group(slug), x_participant_token, account)
     wish = _my_wish(person, wish_id)
     sent = body.model_fields_set
     title = rules.clean_wish_title(body.title) if "title" in sent else wish["title"]
@@ -759,8 +786,13 @@ def update_wish(
 
 
 @router.delete("/api/secret-santa/{slug}/me/wishes/{wish_id}", response_model=WishListResponse)
-def delete_wish(slug: str, wish_id: str, x_participant_token: str | None = Header(default=None)) -> JsonObject:
-    person = participant_for(public_group(slug), x_participant_token)
+def delete_wish(
+    slug: str,
+    wish_id: str,
+    x_participant_token: str | None = Header(default=None),
+    account: User | None = Depends(optional_account),
+) -> JsonObject:
+    person = participant_for(public_group(slug), x_participant_token, account)
     santa_db.delete_wish(_my_wish(person, wish_id)["id"])
     return {"wishes": wishes_of(person)}
 
@@ -770,9 +802,10 @@ def delete_wish(slug: str, wish_id: str, x_participant_token: str | None = Heade
 
 @router.put("/api/secret-santa/{slug}/me/list", response_model=MeResponse)
 def link_list(slug: str, body: LinkListBody, user: User = Depends(current_user)) -> JsonObject:
-    """Needs both the Wishly session (the list must be the account's own) and the participant token."""
+    """Needs the Wishly session (the list must be the account's own) and the participant token, or only
+    the session when the account is tied to a person of the group."""
     group = public_group(slug)
-    person = participant_for(group, body.participant_token)
+    person = participant_for(group, body.participant_token, user)
     if not body.list_id or db.get_owned_list(body.list_id, user["id"]) is None:
         raise HTTPException(404, "Lista não encontrada.")
     santa_db.set_linked_list(person["id"], body.list_id)
@@ -782,9 +815,11 @@ def link_list(slug: str, body: LinkListBody, user: User = Depends(current_user))
 
 
 @router.delete("/api/secret-santa/{slug}/me/list", response_model=MeResponse)
-def unlink_list(slug: str, x_participant_token: str | None = Header(default=None)) -> JsonObject:
+def unlink_list(
+    slug: str, x_participant_token: str | None = Header(default=None), account: User | None = Depends(optional_account)
+) -> JsonObject:
     group = public_group(slug)
-    person = participant_for(group, x_participant_token)
+    person = participant_for(group, x_participant_token, account)
     santa_db.set_linked_list(person["id"], None)
     updated = santa_db.get_participant(group["id"], person["id"])
     assert updated is not None
@@ -800,10 +835,13 @@ def save_email(
     body: SantaEmailBody,
     background: BackgroundTasks,
     x_participant_token: str | None = Header(default=None),
+    account: User | None = Depends(optional_account),
     _: None = Depends(limit_santa_email),
 ) -> JsonObject:
     group = public_group(slug)
-    person = participant_for(group, x_participant_token)
+    person = participant_for(group, x_participant_token, account)
+    if person["user_id"] is not None:
+        raise HTTPException(409, "Você entra pela sua conta do Wishly.")
     if body.consent is not True:
         raise HTTPException(400, "Marque a opção para receber por e-mail.")
     email = clean_email(body.email)
@@ -826,9 +864,11 @@ def save_email(
 
 
 @router.delete("/api/secret-santa/{slug}/me/email", response_model=MeResponse)
-def remove_email(slug: str, x_participant_token: str | None = Header(default=None)) -> JsonObject:
+def remove_email(
+    slug: str, x_participant_token: str | None = Header(default=None), account: User | None = Depends(optional_account)
+) -> JsonObject:
     group = public_group(slug)
-    person = participant_for(group, x_participant_token)
+    person = participant_for(group, x_participant_token, account)
     santa_db.set_email(person["id"], None)
     updated = santa_db.get_participant(group["id"], person["id"])
     assert updated is not None

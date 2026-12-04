@@ -1050,3 +1050,73 @@ def test_organizer_says_which_person_they_are(client):
     assert client.put(url, json={"participant_id": "nao-existe"}, headers=headers).status_code == 404
     other, _ = _auth(client, "bia@example.com")
     assert client.put(url, json={"participant_id": ids["Duda"]}, headers=other).status_code == 404
+
+
+def test_the_tied_account_opens_its_own_part_without_a_token(client):
+    from outbox import mails
+
+    headers, user = _auth(client)
+    group = _create(client, headers, participants=["Olga", "Bia", "Caio"], organizer_index=0)
+    slug = group["slug"]
+    me = client.get(f"/api/secret-santa/{slug}/me", headers=headers)
+    assert me.status_code == 200
+    assert me.json()["me"]["name"] == "Olga" and me.json()["via_account"] is True
+    assert me.json()["receiver"] is None
+
+    added = client.post(f"/api/secret-santa/{slug}/me/wishes", json={"title": "Livro"}, headers=headers)
+    assert added.status_code == 201
+    wish = added.json()["wishes"][0]["id"]
+    assert (
+        client.patch(
+            f"/api/secret-santa/{slug}/me/wishes/{wish}", json={"title": "Livro novo"}, headers=headers
+        ).status_code
+        == 200
+    )
+
+    email = client.put(
+        f"/api/secret-santa/{slug}/me/email", json={"email": "olga@pessoal.example", "consent": True}, headers=headers
+    )
+    assert email.status_code == 409
+    assert email.json()["detail"] == "Você entra pela sua conta do Wishly."
+
+    from app import db
+
+    found = db.create_list(user["id"], "Minha")
+    linked = client.put(f"/api/secret-santa/{slug}/me/list", json={"list_id": found["id"]}, headers=headers)
+    assert linked.status_code == 200 and linked.json()["me"]["list"]["name"] == "Minha"
+
+    drawn = _draw(client, headers, group).json()
+    after = client.get(f"/api/secret-santa/{slug}/me", headers=headers).json()
+    pairs = {giver: receiver for _, giver, receiver in _pairs(group["id"])}
+    names = {p["id"]: p["name"] for p in drawn["participants"]}
+    assert after["receiver"]["name"] == names[pairs[_ids(group)["Olga"]]]
+    seen = client.post(f"/api/secret-santa/{slug}/me/viewed", headers=headers)
+    assert seen.status_code == 200 and seen.json()["viewed"] is True
+    organizer = client.get(f"/api/secret-santa/groups/{group['id']}", headers=headers).json()
+    assert next(p for p in organizer["participants"] if p["name"] == "Olga")["viewed"] is True
+    # The organizer still sees only their own pair, and only through the participant route.
+    assert not _keys(organizer) & SECRET_KEYS
+    assert mails(kind="santa-drawn") == []
+
+
+def test_account_access_needs_the_tie(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers, participants=["Olga", "Bia", "Caio"])
+    slug = group["slug"]
+    # Not tied yet: the session alone opens nothing.
+    assert client.get(f"/api/secret-santa/{slug}/me", headers=headers).status_code == 403
+    other, _ = _auth(client, "bia@example.com")
+    assert client.get(f"/api/secret-santa/{slug}/me", headers=other).status_code == 403
+    broken = client.get(f"/api/secret-santa/{slug}/me", headers={"Authorization": "Bearer nada"})
+    assert broken.status_code == 403
+
+    olga = _ids(group)["Olga"]
+    client.put(f"/api/secret-santa/groups/{group['id']}/me", json={"participant_id": olga}, headers=headers)
+    assert client.get(f"/api/secret-santa/{slug}/me", headers=headers).status_code == 200
+    # A token always wins over the session.
+    bia = _claim(client, group, "Bia")
+    both = client.get(f"/api/secret-santa/{slug}/me", headers={**headers, "X-Participant-Token": bia})
+    assert both.json()["me"]["name"] == "Bia" and both.json()["via_account"] is False
+
+    client.post(f"/api/secret-santa/groups/{group['id']}/participants/{olga}/release", headers=headers)
+    assert client.get(f"/api/secret-santa/{slug}/me", headers=headers).status_code == 403
