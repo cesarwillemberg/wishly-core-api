@@ -6,9 +6,11 @@ or a live e-mail invitation. Revoking all of them frees the slot.
 
 from __future__ import annotations
 
+import json
 from typing import Any, TypedDict
 
-from app.db import _count, connect, utc_now
+from app.db import _count, connect, get_user, utc_now
+from app.rows import User
 
 
 class Usage(TypedDict):
@@ -108,3 +110,9 @@ def usage(user_id: str) -> Usage:
         "memberships": len(membership_ids(user_id)),
         "santa_groups": active_santa_count(user_id),
     }
+
+
+def set_editable_lists(user_id: str, list_ids: list[str]) -> User | None:
+    with connect() as conn:
+        conn.execute("UPDATE users SET editable_lists = ? WHERE id = ?", (json.dumps(list_ids), user_id))
+    return get_user(user_id)

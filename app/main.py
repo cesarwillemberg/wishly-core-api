@@ -39,7 +39,9 @@ from app.plan_routes import (
     require_list_slot,
     require_member_slot,
     require_share_slot,
+    require_writable,
     router as plan_router,
+    writable_lists,
 )
 from app import santa_db
 from app.santa_links import valid_santa_image
@@ -305,6 +307,8 @@ def _present_list(payload: Mapping[str, Any], request: Request | None = None) ->
     members = data.get("members") or []
     data["members"] = members
     data["collaborative"] = len(members) > 1
+    # Read-only on the free plan is decided per account; `get_lists` and `get_items` fill it in.
+    data.setdefault("writable", True)
     editor_code = data.pop("invite_editor_code", None)
     viewer_code = data.pop("invite_viewer_code", None)
     data.pop("invite_role", None)
@@ -494,20 +498,28 @@ def _clean_invite_role(value: str) -> InviteRole:
     return role
 
 
-def _access(list_id: str, user: User, minimum: Role = "viewer") -> ListSummary:
+def _access(list_id: str, user: User, minimum: Role = "viewer", *, write: bool | None = None) -> ListSummary:
+    """The list as `user` sees it, with at least `minimum`.
+
+    `write` (by default, every editor action) also refuses a list that is read-only on the free
+    plan. Removing things, leaving and the sharing switches stay open so anyone can get back under
+    the limits.
+    """
     found = db.get_list_for_member(list_id, user["id"])
     if found is None:
         raise HTTPException(404, "Lista não encontrada.")
     if _ROLE_RANK[found["role"]] < _ROLE_RANK[minimum]:
         raise HTTPException(403, "Você só pode ver esta lista.")
+    if write if write is not None else minimum == "editor":
+        require_writable(found, user)
     return found
 
 
-def _access_item(item_id: str, user: User, minimum: Role = "editor") -> Item:
+def _access_item(item_id: str, user: User, minimum: Role = "editor", *, write: bool | None = None) -> Item:
     item = db.get_item(item_id)
     if item is None:
         raise HTTPException(404, "Item não encontrado.")
-    _access(item["list_id"], user, minimum)
+    _access(item["list_id"], user, minimum, write=write)
     return item
 
 
@@ -1472,7 +1484,9 @@ def purge_notification(notification_id: str, user: User = Depends(current_user))
 
 @app.get("/api/lists")
 def get_lists(request: Request, user: User = Depends(current_user)) -> JsonObject:
-    return {"lists": [_present_list(item, request) for item in db.lists_for_user(user["id"])]}
+    rows = db.lists_for_user(user["id"])
+    allowed = writable_lists(user, rows)
+    return {"lists": [{**_present_list(item, request), "writable": item["id"] in allowed} for item in rows]}
 
 
 @app.post("/api/lists", status_code=201)
@@ -1484,7 +1498,7 @@ def post_list(body: ListBody, request: Request, user: User = Depends(current_use
 
 @app.patch("/api/lists/{list_id}")
 def patch_list(list_id: str, body: ListBody, request: Request, user: User = Depends(current_user)) -> JsonObject:
-    _access(list_id, user, "owner")
+    _access(list_id, user, "owner", write=True)
     updated = db.rename_list(list_id, user["id"], _clean_name(body.name))
     if updated is None:
         raise HTTPException(404, "Lista não encontrada.")
@@ -1800,7 +1814,7 @@ def leave_list(list_id: str, user: User = Depends(current_user)) -> Response:
 def patch_list_settings(
     list_id: str, body: ListSettings, request: Request, user: User = Depends(current_user)
 ) -> JsonObject:
-    _access(list_id, user, "owner")
+    _access(list_id, user, "owner", write=True)
     sent = body.model_fields_set
     fields: JsonObject = {}
     if "reservations_enabled" in sent and body.reservations_enabled is not None:
@@ -1832,7 +1846,7 @@ def get_items(list_id: str, request: Request, user: User = Depends(current_user)
     )
     totals, purchased_totals, unpriced = _split_totals(items)
     return {
-        "list": _present_list(found, request),
+        "list": {**_present_list(found, request), "writable": list_id in writable_lists(user, [found])},
         "categories": db.list_categories(list_id),
         "items": items,
         "totals": totals,
@@ -2103,7 +2117,8 @@ def owner_clear_reservation(item_id: str, user: User = Depends(current_user)) ->
 
 @app.delete("/api/items/{item_id}", status_code=204)
 def remove_item(item_id: str, user: User = Depends(current_user)) -> Response:
-    _access_item(item_id, user, "editor")
+    # Removing stays open on a read-only list: it is how someone gets back under the limits.
+    _access_item(item_id, user, "editor", write=False)
     if not db.delete_item(item_id):
         raise HTTPException(404, "Item não encontrado.")
     return Response(status_code=204)
