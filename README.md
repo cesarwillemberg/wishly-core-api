@@ -152,6 +152,8 @@ Stripe dashboard setup (test mode first): products with the prices below in BRL;
 
 Every item an API answer carries (members, the public list, secret Santa wishes and linked lists) has `buy_url`: the saved link with the store's affiliate code, built in `app/affiliate.py` at answer time. The saved `url` never changes. Amazon Brasil gets `tag=AFFILIATE_AMAZON_TAG` (an existing tag is replaced); stores listed in `AFFILIATE_AWIN_MERCHANTS` (`domain:merchant_id`) get Awin's deep link with `AFFILIATE_AWIN_ID`; any other store, or a missing code, gets the saved link; the `.invalid` placeholder and non-http(s) links get `null`. Stores are compared with `host_matches`. Price e-mails never use `buy_url` (the Amazon program forbids affiliate links in e-mail; `tests/test_affiliate.py` checks the mail code). Mercado Livre and Magazine Luiza need links made in their own tools and are not covered.
 
+Clicks (migration `020_outbound_clicks`): the web posts `POST /api/clicks {item_id, source}` (`member`, `public` or `santa`; no session; `WISHLY_CLICK_RATE`, 60/min) when someone opens a product link. Only the store's domain, the source, whether the link had a code and the time are stored; never the link, the item or who clicked. An unknown item is 404. `GET /api/debug/clicks-report?days=30` (header `x-wishly-debug`, like the scrape report; not in OpenAPI) counts them per domain.
+
 ### Prices and how they were set
 
 Consulted on 2026-12-04 at stripe.com/br/pricing and stripe.com/br/billing/pricing: domestic card 3.99% + R$ 0.39 per one-off payment, card through Billing 3.99% + R$ 0.50, +2% for international cards, Billing 0.7% of the billed volume, R$ 55 per dispute. The Pix fee is not published on those pages; the card fee is used for every sale, which covers it.

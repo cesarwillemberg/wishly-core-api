@@ -2342,7 +2342,7 @@ def test_scrape_attempts_migration_upgrades_and_downgrades(tmp_path, monkeypatch
     tables, indexes, version, columns = state()
     assert "scrape_attempts" in tables
     assert {"ix_scrape_attempts_domain", "ix_scrape_attempts_created"} <= indexes
-    assert version == "019_event_passes"
+    assert version == "020_outbound_clicks"
     assert "url" not in columns
     assert {"domain", "trigger", "status", "kind", "proxy_used", "duration_ms", "created_at"} <= set(columns)
     command.downgrade(cfg, "011_subcategories")
@@ -2350,7 +2350,7 @@ def test_scrape_attempts_migration_upgrades_and_downgrades(tmp_path, monkeypatch
     assert "scrape_attempts" not in tables
     assert version == "011_subcategories"
     command.upgrade(cfg, "head")
-    assert state()[2] == "019_event_passes"
+    assert state()[2] == "020_outbound_clicks"
 
 
 # --- Role values and best-effort e-mail logs ---
