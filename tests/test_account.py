@@ -251,12 +251,26 @@ def test_signup_validation_messages(client):
         ({"accept_terms": False}, "Aceite os Termos de Uso e a Política de Privacidade para continuar."),
         ({"accept_privacy": False}, "Aceite os Termos de Uso e a Política de Privacidade para continuar."),
         ({"terms_version": "1999-01-01"}, "Os termos foram atualizados. Recarregue a página e aceite de novo."),
+        ({"privacy_version": None}, "Os termos foram atualizados. Recarregue a página e aceite de novo."),
     ]
     for override, message in cases:
         response = client.post("/api/auth/register", json=_body(**override))
         assert response.status_code == 400, (override, response.text)
         assert response.json()["detail"] == message, override
     assert db.get_user_by_email("maria@example.com") is None
+
+
+def test_the_previous_legal_texts_are_still_accepted_while_the_web_deploys(client):
+    old_terms = next(iter(rules.PREVIOUS_TERMS_VERSIONS))
+    old_privacy = next(iter(rules.PREVIOUS_PRIVACY_VERSIONS))
+    response = client.post("/api/auth/register", json=_body(terms_version=old_terms, privacy_version=old_privacy))
+    assert response.status_code == 201, response.text
+    with sqlite3.connect(db.db_path()) as raw:
+        stored = raw.execute(
+            "SELECT terms_version, privacy_version FROM users WHERE email = ?", ("maria@example.com",)
+        ).fetchone()
+    # The account keeps the version it was shown, not the newest one.
+    assert stored == (old_terms, old_privacy)
 
 
 def test_foreigner_signs_up_without_cpf(client):
