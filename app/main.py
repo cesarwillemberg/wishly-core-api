@@ -34,7 +34,10 @@ from app import db
 from app import pii
 from app.account_routes import auth_payload, notify_password_changed, public_user, router as account_router
 from app.account_rules import clean_new_password
-from app.plan_routes import router as plan_router
+from app.plan_routes import (
+    require_list_slot,
+    router as plan_router,
+)
 from app import santa_db
 from app.santa_links import valid_santa_image
 from app.santa_rules import valid_slug
@@ -1470,7 +1473,9 @@ def get_lists(request: Request, user: User = Depends(current_user)) -> JsonObjec
 
 @app.post("/api/lists", status_code=201)
 def post_list(body: ListBody, request: Request, user: User = Depends(current_user)) -> JsonObject:
-    return _present_list(db.create_list(user["id"], _clean_name(body.name)), request)
+    name = _clean_name(body.name)
+    require_list_slot(user)
+    return _present_list(db.create_list(user["id"], name), request)
 
 
 @app.patch("/api/lists/{list_id}")
