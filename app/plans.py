@@ -13,7 +13,7 @@ import logging
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from app.rows import User
@@ -133,6 +133,22 @@ def limits_for(user: User, now: datetime | None = None) -> Limits:
 def restricted(user: User, now: datetime | None = None) -> bool:
     """Whether lists past the free limits are read-only for this account (Plus ran out)."""
     return enforced(now) and not is_legacy(user) and not is_plus(user, now)
+
+
+ACTIVE_STATUSES = frozenset({"active", "trialing"})
+# A renewal that failed keeps Plus this long from the start of the unpaid period, while Stripe
+# retries. A Pix Automático renewal alone can take up to 7 days to settle.
+PAST_DUE_GRACE_DAYS = 7
+
+
+def plus_until_for(status: str | None, period_start: datetime | None, period_end: datetime | None) -> datetime | None:
+    """Until when a Stripe subscription in `status` grants Plus, or None when it grants nothing."""
+    if status in ACTIVE_STATUSES and period_end is not None:
+        return period_end + timedelta(days=PLUS_GRACE_DAYS)
+    if status == "past_due" and period_start is not None:
+        grace = period_start + timedelta(days=PAST_DUE_GRACE_DAYS)
+        return min(grace, period_end + timedelta(days=PLUS_GRACE_DAYS)) if period_end is not None else grace
+    return None
 
 
 def within(limit: int | None, used: int) -> bool:

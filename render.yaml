@@ -70,5 +70,19 @@ services:
       # WISHLY_SCRAPE_ATTEMPT_DAYS (default 90) sets how long the report keeps rows.
       - key: WISHLY_DEBUG_TOKEN
         sync: false
+      # Plans. Until WISHLY_PLANS_START (an ISO date-time, e.g. 2027-01-15T03:00:00+00:00) is set
+      # and reached, nothing is limited. Accounts created before it keep what they have.
+      - key: WISHLY_PLANS_START
+        sync: false
+      # Stripe (Wishly Plus). Without STRIPE_SECRET_KEY the billing routes answer 404 and nothing is
+      # for sale. The price ids come from the Stripe dashboard (Products); the amounts live there.
+      - key: STRIPE_SECRET_KEY
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
+      - key: STRIPE_PRICE_PLUS_MONTHLY
+        sync: false
+      - key: STRIPE_PRICE_PLUS_YEARLY
+        sync: false
       - key: PYTHONUNBUFFERED
         value: "1"
