@@ -10,16 +10,19 @@ Like `account_routes.py`, this module publishes its models (`response_model=`) a
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import secrets
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict
 
 from app import santa_db
 from app import santa_rules as rules
 from app.auth import current_user
-from app.limit import limit_santa_create
+from app.limit import limit_santa_create, limit_santa_join
 from app.rows import SantaGroup, SantaParticipant, User
 from app.santa_draw import MIN_PEOPLE, DrawError
 
@@ -118,6 +121,94 @@ class ExclusionsBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     pairs: list[tuple[str, str]] = []
+
+
+class PublicParticipant(BaseModel):
+    id: str
+    name: str
+    claimed: bool
+
+
+class PublicGroup(BaseModel):
+    """What anyone with the group link sees. Never pairs, tokens or e-mails."""
+
+    slug: str
+    name: str
+    event_at: str | None
+    budget_min_cents: int | None
+    budget_max_cents: int | None
+    status: Literal["draft", "drawn"]
+    draw_version: int
+    delete_after: str
+    # True when "Não achei meu nome" may add someone right now.
+    allow_self_join: bool
+    participants: list[PublicParticipant]
+
+
+class ClaimBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    participant_id: str | None = None
+
+
+class JoinBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str | None = None
+
+
+class ClaimResponse(BaseModel):
+    """`token` is shown only here. The API keeps only its SHA-256 digest."""
+
+    token: str
+    participant_id: str
+
+
+class Wish(BaseModel):
+    id: str
+    title: str
+    url: str | None
+    price_cents: int | None
+
+
+class LinkedItem(BaseModel):
+    id: str
+    name: str
+    url: str | None
+    price: float | None
+    currency: str | None
+    image: str | None
+
+
+class LinkedList(BaseModel):
+    name: str
+    items: list[LinkedItem]
+
+
+class MeInfo(BaseModel):
+    id: str
+    name: str
+    has_email: bool
+    wishes: list[Wish]
+    list: LinkedList | None
+    list_id: str | None
+
+
+class ReceiverInfo(BaseModel):
+    name: str
+    wishes: list[Wish]
+    list: LinkedList | None
+
+
+class MeResponse(BaseModel):
+    me: MeInfo
+    group: PublicGroup
+    # Saw the current draw.
+    viewed: bool
+    # Saw an earlier draw that has since been redone.
+    seen_previous_version: bool
+    # Only after the draw: the person this participant gives a gift to.
+    receiver: ReceiverInfo | None
 
 
 class DrawBody(BaseModel):
@@ -372,3 +463,145 @@ def reopen_group(group_id: str, user: User = Depends(current_user)) -> JsonObjec
     if not santa_db.reopen(group["id"]):
         raise HTTPException(409, "O grupo já está aberto para editar.")
     return organizer_group(owned_group(group_id, user))
+
+
+@router.post("/api/secret-santa/groups/{group_id}/participants/{participant_id}/release", response_model=OrganizerGroup)
+def release_participant(group_id: str, participant_id: str, user: User = Depends(current_user)) -> JsonObject:
+    group = owned_group(group_id, user)
+    person = owned_participant(group, participant_id)
+    santa_db.release(group["id"], person["id"])
+    return organizer_group(group)
+
+
+# --- Participants (no account) ---
+
+_LINK_GONE = "Esse link não está mais disponível."
+_RELEASED = "Seu nome foi liberado. Escolha de novo."
+
+
+def public_group(slug: str) -> SantaGroup:
+    found = santa_db.group_by_slug(slug) if rules.valid_slug(slug) else None
+    if found is None:
+        raise HTTPException(404, _LINK_GONE)
+    return found
+
+
+def token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def participant_for(group: SantaGroup, token: str | None) -> SantaParticipant:
+    """The participant holding `token` in this group. Anything else is the same 403."""
+    if not token or len(token) > 200:
+        raise HTTPException(403, _RELEASED)
+    digest = token_digest(token)
+    found = santa_db.participant_by_token(group["id"], digest)
+    if found is None or not found["token_hash"] or not hmac.compare_digest(found["token_hash"], digest):
+        raise HTTPException(403, _RELEASED)
+    return found
+
+
+def can_self_join(group: SantaGroup, count: int) -> bool:
+    return group["allow_self_join"] and group["status"] == "draft" and count < rules.MAX_PARTICIPANTS
+
+
+def public_view(group: SantaGroup) -> JsonObject:
+    people = sorted(santa_db.participants(group["id"]), key=lambda person: person["name_key"])
+    return {
+        "slug": group["slug"],
+        "name": group["name"],
+        "event_at": group["event_at"],
+        "budget_min_cents": group["budget_min_cents"],
+        "budget_max_cents": group["budget_max_cents"],
+        "status": group["status"],
+        "draw_version": group["draw_version"],
+        "delete_after": group["delete_after"],
+        "allow_self_join": can_self_join(group, len(people)),
+        "participants": [
+            {"id": person["id"], "name": person["name"], "claimed": person["claimed_at"] is not None}
+            for person in people
+        ],
+    }
+
+
+def wishes_of(person: SantaParticipant) -> list[JsonObject]:
+    return []
+
+
+def linked_list_of(group: SantaGroup, person: SantaParticipant) -> JsonObject | None:
+    return None
+
+
+def me_payload(group: SantaGroup, person: SantaParticipant) -> JsonObject:
+    drawn = group["status"] == "drawn"
+    version = group["draw_version"]
+    receiver: JsonObject | None = None
+    if drawn:
+        receiver_id = santa_db.receiver_of(group["id"], version, person["id"])
+        found = santa_db.get_participant(group["id"], receiver_id) if receiver_id else None
+        if found is not None:
+            receiver = {"name": found["name"], "wishes": wishes_of(found), "list": linked_list_of(group, found)}
+    return {
+        "me": {
+            "id": person["id"],
+            "name": person["name"],
+            "has_email": bool(person["email"]),
+            "wishes": wishes_of(person),
+            "list": linked_list_of(group, person),
+            "list_id": person["wishlist_list_id"],
+        },
+        "group": public_view(group),
+        "viewed": drawn and person["viewed_version"] == version,
+        "seen_previous_version": drawn and 0 < person["viewed_version"] < version,
+        "receiver": receiver,
+    }
+
+
+@router.get("/api/secret-santa/{slug}", response_model=PublicGroup)
+def view_group(slug: str) -> JsonObject:
+    return public_view(public_group(slug))
+
+
+@router.post("/api/secret-santa/{slug}/claim", response_model=ClaimResponse)
+def claim_name(slug: str, body: ClaimBody, _: None = Depends(limit_santa_join)) -> JsonObject:
+    group = public_group(slug)
+    person = santa_db.get_participant(group["id"], body.participant_id or "")
+    if person is None:
+        raise HTTPException(404, "Esse nome não está mais no grupo.")
+    token = secrets.token_urlsafe(24)
+    if not santa_db.claim(group["id"], person["id"], token_digest(token)):
+        raise HTTPException(409, "Alguém acabou de escolher esse nome.")
+    return {"token": token, "participant_id": person["id"]}
+
+
+@router.post("/api/secret-santa/{slug}/join", status_code=201, response_model=ClaimResponse)
+def join_group(slug: str, body: JoinBody, _: None = Depends(limit_santa_join)) -> JsonObject:
+    group = public_group(slug)
+    name = rules.clean_participant_name(body.name)
+    if group["status"] != "draft" or not group["allow_self_join"]:
+        raise HTTPException(409, "O sorteio já saiu. Peça para o organizador incluir você.")
+    if santa_db.participant_count(group["id"]) >= rules.MAX_PARTICIPANTS:
+        raise HTTPException(409, "O grupo está cheio. Avise o organizador.")
+    if santa_db.name_taken(group["id"], name):
+        raise HTTPException(409, "Já tem alguém com esse nome. Toque nele na lista.")
+    token = secrets.token_urlsafe(24)
+    participant_id = santa_db.join(group["id"], name, token_digest(token))
+    return {"token": token, "participant_id": participant_id}
+
+
+@router.get("/api/secret-santa/{slug}/me", response_model=MeResponse)
+def my_view(slug: str, x_participant_token: str | None = Header(default=None)) -> JsonObject:
+    group = public_group(slug)
+    return me_payload(group, participant_for(group, x_participant_token))
+
+
+@router.post("/api/secret-santa/{slug}/me/viewed", response_model=MeResponse)
+def mark_viewed(slug: str, x_participant_token: str | None = Header(default=None)) -> JsonObject:
+    group = public_group(slug)
+    person = participant_for(group, x_participant_token)
+    if group["status"] != "drawn":
+        raise HTTPException(409, "O sorteio ainda não saiu.")
+    santa_db.mark_viewed(person["id"], group["draw_version"])
+    updated = santa_db.get_participant(group["id"], person["id"])
+    assert updated is not None
+    return me_payload(group, updated)

@@ -423,3 +423,156 @@ def test_draw_is_only_for_the_owner(client):
     other, _ = _auth(client, "bia@example.com")
     assert _draw(client, other, group).status_code == 404
     assert client.post(f"/api/secret-santa/groups/{group['id']}/reopen", headers=other).status_code == 404
+
+
+# --- Participants ---
+
+
+def _claim(client, group, name):
+    person = _ids(group)[name]
+    response = client.post(f"/api/secret-santa/{group['slug']}/claim", json={"participant_id": person})
+    assert response.status_code == 200, response.text
+    return response.json()["token"]
+
+
+def _me(client, slug, token):
+    return client.get(f"/api/secret-santa/{slug}/me", headers={"X-Participant-Token": token})
+
+
+def test_public_view_has_names_but_no_secrets(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    view = client.get(f"/api/secret-santa/{group['slug']}")
+    assert view.status_code == 200
+    body = view.json()
+    assert body["name"] == "Família" and body["status"] == "draft" and body["allow_self_join"] is True
+    assert [p["name"] for p in body["participants"]] == sorted(NAMES[:5], key=str.casefold)
+    assert not _keys(body) & SECRET_KEYS
+    assert "id" not in body and "owner_id" not in body
+    assert client.get("/api/secret-santa/ZZZZZZZZZZZZ").status_code == 404
+    assert client.get("/api/secret-santa/curto").status_code == 404
+
+
+def test_claim_once_and_see_the_result_after_the_draw(client, caplog):
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    token = _claim(client, group, "Ana")
+    again = client.post(f"/api/secret-santa/{group['slug']}/claim", json={"participant_id": _ids(group)["Ana"]})
+    assert again.status_code == 409
+    assert again.json()["detail"] == "Alguém acabou de escolher esse nome."
+
+    view = client.get(f"/api/secret-santa/{group['slug']}").json()
+    assert {p["name"]: p["claimed"] for p in view["participants"]}["Ana"] is True
+    assert token not in str(view)
+
+    before = _me(client, group["slug"], token).json()
+    assert before["me"]["name"] == "Ana" and before["receiver"] is None and before["viewed"] is False
+
+    drawn = _draw(client, headers, group).json()
+    after = _me(client, group["slug"], token).json()
+    pairs = {giver: receiver for _, giver, receiver in _pairs(group["id"])}
+    names = {p["id"]: p["name"] for p in drawn["participants"]}
+    assert after["receiver"]["name"] == names[pairs[_ids(group)["Ana"]]]
+    assert after["group"]["status"] == "drawn"
+
+    organizer = client.get(f"/api/secret-santa/groups/{group['id']}", headers=headers).json()
+    ana = next(p for p in organizer["participants"] if p["name"] == "Ana")
+    assert ana["claimed"] is True and ana["viewed"] is False
+    seen = client.post(f"/api/secret-santa/{group['slug']}/me/viewed", headers={"X-Participant-Token": token})
+    assert seen.status_code == 200 and seen.json()["viewed"] is True
+    organizer = client.get(f"/api/secret-santa/groups/{group['id']}", headers=headers).json()
+    assert next(p for p in organizer["participants"] if p["name"] == "Ana")["viewed"] is True
+    assert not _keys(organizer) & SECRET_KEYS
+    assert all(token not in record.getMessage() for record in caplog.records)
+
+
+def test_redraw_shows_the_notice_only_to_who_saw_the_old_one(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    ana = _claim(client, group, "Ana")
+    bia = _claim(client, group, "Bia")
+    drawn = _draw(client, headers, group).json()
+    client.post(f"/api/secret-santa/{group['slug']}/me/viewed", headers={"X-Participant-Token": ana})
+    _draw(client, headers, drawn, redo=True)
+    assert _me(client, group["slug"], ana).json()["seen_previous_version"] is True
+    assert _me(client, group["slug"], ana).json()["viewed"] is False
+    assert _me(client, group["slug"], bia).json()["seen_previous_version"] is False
+
+
+def test_bad_or_released_tokens_are_refused(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    token = _claim(client, group, "Ana")
+    assert _me(client, group["slug"], "nao-existe").status_code == 403
+    assert client.get(f"/api/secret-santa/{group['slug']}/me").status_code == 403
+
+    other = _create(client, headers, name="Outro")
+    # A token from another group does not open this one.
+    assert _me(client, other["slug"], token).status_code == 403
+
+    released = client.post(
+        f"/api/secret-santa/groups/{group['id']}/participants/{_ids(group)['Ana']}/release", headers=headers
+    )
+    assert released.status_code == 200
+    assert next(p for p in released.json()["participants"] if p["name"] == "Ana")["claimed"] is False
+    refused = _me(client, group["slug"], token)
+    assert refused.status_code == 403
+    assert refused.json()["detail"] == "Seu nome foi liberado. Escolha de novo."
+    # The name can be picked again.
+    assert _claim(client, group, "Ana") != token
+
+
+def test_join_by_link(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    url = f"/api/secret-santa/{group['slug']}/join"
+    joined = client.post(url, json={"name": "Zeca"})
+    assert joined.status_code == 201
+    me = _me(client, group["slug"], joined.json()["token"]).json()
+    assert me["me"]["name"] == "Zeca"
+    assert client.post(url, json={"name": "ana"}).status_code == 409
+    assert client.post(url, json={"name": ""}).status_code == 400
+
+    client.patch(f"/api/secret-santa/groups/{group['id']}", json={"allow_self_join": False}, headers=headers)
+    closed = client.post(url, json={"name": "Lia"})
+    assert closed.status_code == 409
+    assert client.get(f"/api/secret-santa/{group['slug']}").json()["allow_self_join"] is False
+
+
+def test_join_after_the_draw_or_when_full(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    _draw(client, headers, group)
+    after = client.post(f"/api/secret-santa/{group['slug']}/join", json={"name": "Zeca"})
+    assert after.status_code == 409
+    assert after.json()["detail"] == "O sorteio já saiu. Peça para o organizador incluir você."
+
+    full = _create(client, headers, name="Cheio", participants=[f"P{i}" for i in range(100)])
+    response = client.post(f"/api/secret-santa/{full['slug']}/join", json={"name": "Zeca"})
+    assert response.status_code == 409
+    assert response.json()["detail"] == "O grupo está cheio. Avise o organizador."
+
+
+def test_viewed_needs_a_draw_and_expired_group_is_gone(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    token = _claim(client, group, "Ana")
+    early = client.post(f"/api/secret-santa/{group['slug']}/me/viewed", headers={"X-Participant-Token": token})
+    assert early.status_code == 409
+    past = _iso(datetime.now(timezone.utc) - timedelta(minutes=1))
+    _db_execute("UPDATE santa_groups SET delete_after = ? WHERE id = ?", (past, group["id"]))
+    assert client.get(f"/api/secret-santa/{group['slug']}").status_code == 404
+    assert _me(client, group["slug"], token).status_code == 404
+
+
+def test_only_the_digest_of_the_token_is_stored(client):
+    import hashlib
+
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    token = _claim(client, group, "Ana")
+    from app import db
+
+    with db.connect() as conn:
+        row = conn.execute("SELECT token_hash FROM santa_participants WHERE name = 'Ana'").fetchone()
+    assert row["token_hash"] == hashlib.sha256(token.encode()).hexdigest()
