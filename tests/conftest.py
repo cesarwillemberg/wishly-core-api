@@ -9,6 +9,7 @@ os.environ.setdefault("WISHLY_SANTA_CREATE_RATE", "10000")
 os.environ.setdefault("WISHLY_SANTA_JOIN_RATE", "10000")
 os.environ.setdefault("WISHLY_SANTA_EMAIL_RATE", "10000")
 os.environ.setdefault("WISHLY_BILLING_RATE", "10000")
+os.environ.setdefault("WISHLY_CLICK_RATE", "10000")
 os.environ.setdefault("WISHLY_SCRAPE_INLINE", "1")
 os.environ.setdefault("WISHLY_PII_KEY", "test-pii-key-with-at-least-32-characters")
 

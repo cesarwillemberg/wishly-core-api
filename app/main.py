@@ -34,6 +34,7 @@ from app import db
 from app import pii
 from app.account_routes import auth_payload, notify_password_changed, public_user, router as account_router
 from app.account_rules import clean_new_password
+from app import click_db
 from app.affiliate import buy_url
 from app.billing_routes import router as billing_router
 from app.plan_routes import (
@@ -62,7 +63,7 @@ from app.extractor import (
 )
 from app.email_links import email_image_url, unsubscribe_url, valid_image_link, valid_unsubscribe_link
 from app.fetch import ensure_public_url, fetch_image
-from app.limit import limit_account, limit_invite, limit_scrape
+from app.limit import limit_account, limit_click, limit_invite, limit_scrape
 from app.mail import DropNotice, RenderedEmail, render_price_email
 from app.price_alerts import PriceDrop, bell_body, email_worthy, price_drop_from, should_email
 from app.rows import (
@@ -1159,6 +1160,44 @@ def scrape_report(days: str = "30", x_wishly_debug: str | None = Header(default=
     if not 1 <= window <= 365:
         raise HTTPException(400, "Informe days entre 1 e 365.")
     return db.scrape_report(window)
+
+
+@app.get("/api/debug/clicks-report", include_in_schema=False)
+def clicks_report(days: str = "30", x_wishly_debug: str | None = Header(default=None)) -> JsonObject:
+    """Clicks on product links per store domain, origin and whether the link had an affiliate code."""
+    _require_debug(x_wishly_debug)
+    try:
+        window = int(days)
+    except ValueError:
+        window = 0
+    if not 1 <= window <= 365:
+        raise HTTPException(400, "Informe days entre 1 e 365.")
+    return {"days": window, "clicks": click_db.click_report(window)}
+
+
+class ClickBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    item_id: str | None = None
+    source: str | None = None
+
+
+_CLICK_SOURCES = frozenset({"member", "public", "santa"})
+
+
+@app.post("/api/clicks", status_code=204)
+def record_click(body: ClickBody, _: None = Depends(limit_click)) -> Response:
+    """A click on an item's product link. Stores only the store's domain and where it came from."""
+    item_id = (body.item_id or "").strip()
+    item = db.get_item(item_id) if item_id and len(item_id) <= 64 else None
+    if item is None:
+        raise HTTPException(404, "Item não encontrado.")
+    link = buy_url(item["url"])
+    host = (urlparse(link).hostname or "").lower() if link else ""
+    if link and host:
+        source = body.source if body.source in _CLICK_SOURCES else "public"
+        store = (urlparse(item["url"]).hostname or host).lower().removeprefix("www.")
+        click_db.record_click(store, source, affiliate=link != item["url"])
+    return Response(status_code=204)
 
 
 @app.post("/api/cron/check-prices")

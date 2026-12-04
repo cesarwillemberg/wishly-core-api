@@ -86,3 +86,53 @@ def test_price_emails_never_carry_the_affiliate_link(codes):
         if path.is_file() and path.suffix in {".py", ".html", ".txt"}
     )
     assert "buy_url" not in sources and "buy_url" not in templates
+
+
+# --- Clicks ---
+
+
+def _item(client, monkeypatch, url):
+    from app import db
+    from app.auth import hash_password
+    from app.extractor import Extracted
+
+    monkeypatch.setattr("app.main.ensure_public_url", lambda value: value)
+    monkeypatch.setattr("app.main.extract_product", lambda value, **_: Extracted(status="failed", final_url=value))
+    db.register_user("ana@example.com", hash_password("senha-forte"))
+    token = client.post("/api/auth/login", json={"email": "ana@example.com", "password": "senha-forte"}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    list_id = client.get("/api/lists", headers=headers).json()["lists"][0]["id"]
+    return client.post(f"/api/lists/{list_id}/items", json={"url": url, "name": "Echo"}, headers=headers).json()["id"]
+
+
+def test_a_click_stores_only_the_store_and_where_it_came_from(client, codes, monkeypatch):
+    from app import db
+
+    item_id = _item(client, monkeypatch, "https://www.amazon.com.br/dp/B09B8XVSDP?ref=segredo")
+    assert client.post("/api/clicks", json={"item_id": item_id, "source": "public"}).status_code == 204
+    assert client.post("/api/clicks", json={"item_id": item_id, "source": "estranho"}).status_code == 204
+    with db.connect() as conn:
+        rows = [dict(row) for row in conn.execute("SELECT * FROM outbound_clicks").fetchall()]
+    assert {row["domain"] for row in rows} == {"amazon.com.br"}
+    assert {row["source"] for row in rows} == {"public"}
+    assert all(row["affiliate"] == 1 for row in rows)
+    assert set(rows[0]) == {"id", "domain", "source", "affiliate", "created_at"}
+    assert "segredo" not in repr(rows)
+
+
+def test_a_click_on_an_unknown_item_is_a_404(client):
+    assert client.post("/api/clicks", json={"item_id": "nao-existe"}).status_code == 404
+    assert client.post("/api/clicks", json={}).status_code == 404
+
+
+def test_the_click_report_needs_the_debug_token(client, codes, monkeypatch):
+    monkeypatch.delenv("WISHLY_DEBUG_FETCH", raising=False)
+    monkeypatch.setenv("WISHLY_DEBUG_TOKEN", "token-de-debug-longo")
+    item_id = _item(client, monkeypatch, "https://www.kabum.com.br/produto/1")
+    client.post("/api/clicks", json={"item_id": item_id, "source": "member"})
+    assert client.get("/api/debug/clicks-report").status_code == 404
+    report = client.get("/api/debug/clicks-report", headers={"x-wishly-debug": "token-de-debug-longo"}).json()
+    assert report == {
+        "days": 30,
+        "clicks": [{"domain": "kabum.com.br", "source": "member", "affiliate": True, "clicks": 1}],
+    }
