@@ -154,6 +154,10 @@ Every item an API answer carries (members, the public list, secret Santa wishes 
 
 Clicks (migration `020_outbound_clicks`): the web posts `POST /api/clicks {item_id, source}` (`member`, `public` or `santa`; no session; `WISHLY_CLICK_RATE`, 60/min) when someone opens a product link. Only the store's domain, the source, whether the link had a code and the time are stored; never the link, the item or who clicked. An unknown item is 404. `GET /api/debug/clicks-report?days=30` (header `x-wishly-debug`, like the scrape report; not in OpenAPI) counts them per domain.
 
+### Pix "vaquinha": the Connect check comes first
+
+The contributions feature (guests paying part of an item by Pix, straight to the list owner, Wishly keeping a fee) waits for one check that needs the owner's Stripe test key: `scripts/connect_check.py` (`account`, then `charge acct_…`, then `verify cs_test_…`; it refuses a live key). It answers whether a Brazilian platform can create Express accounts for people in Brazil and take a Pix with `transfer_data.destination` and `application_fee_amount`, and prints the fee Stripe keeps for a Pix, which this page does not publish. Known so far: Stripe Brazil declines cross-border payments, and Brazilian accounts take Pix only for one-off payments. If the check fails, the contributions are planned again with Mercado Pago or Asaas split payments. The fee to charge, `WISHLY_CONTRIBUTION_FEE_BPS`, is 552 (4% net after 27.5% tax) + 25 (Connect) + the Pix fee the check prints.
+
 ### Prices and how they were set
 
 Consulted on 2026-12-04 at stripe.com/br/pricing and stripe.com/br/billing/pricing: domestic card 3.99% + R$ 0.39 per one-off payment, card through Billing 3.99% + R$ 0.50, +2% for international cards, Billing 0.7% of the billed volume, R$ 55 per dispute. The Pix fee is not published on those pages; the card fee is used for every sale, which covers it.
