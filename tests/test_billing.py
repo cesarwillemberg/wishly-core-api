@@ -48,7 +48,7 @@ class FakeStripe:
             return httpx.Response(200, json={"id": "cus_123"})
         if path.startswith("/prices/"):
             price = path.rsplit("/", 1)[1]
-            amount = {"price_m": 1190, "price_y": 9190}.get(price)
+            amount = {"price_m": 1190, "price_y": 9190, "price_pl": 3190, "price_ps": 1690}.get(price)
             interval = {"price_m": "month", "price_y": "year"}.get(price)
             return httpx.Response(
                 200, json={"id": price, "unit_amount": amount, "currency": "brl", "recurring": {"interval": interval}}
@@ -79,6 +79,8 @@ def stripe(monkeypatch):
     monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", "whsec_test_fake")
     monkeypatch.setenv("STRIPE_PRICE_PLUS_MONTHLY", "price_m")
     monkeypatch.setenv("STRIPE_PRICE_PLUS_YEARLY", "price_y")
+    monkeypatch.setenv("STRIPE_PRICE_PASS_LIST", "price_pl")
+    monkeypatch.setenv("STRIPE_PRICE_PASS_SANTA", "price_ps")
     monkeypatch.setattr(billing, "transport", httpx.MockTransport(fake.handler))
     billing.clear_price_cache()
     yield fake
@@ -163,11 +165,13 @@ def test_offers_come_from_the_stripe_prices(client, stripe):
         "offers": [
             {"kind": "plus_monthly", "price_cents": 1190, "currency": "brl", "interval": "month"},
             {"kind": "plus_yearly", "price_cents": 9190, "currency": "brl", "interval": "year"},
+            {"kind": "pass_list", "price_cents": 3190, "currency": "brl", "interval": None},
+            {"kind": "pass_santa", "price_cents": 1690, "currency": "brl", "interval": None},
         ],
     }
     client.get("/api/billing/offers", headers=headers)
     # The prices are kept for an hour.
-    assert len([call for call in stripe.calls if call[1].startswith("/prices/")]) == 2
+    assert len([call for call in stripe.calls if call[1].startswith("/prices/")]) == 4
 
 
 def test_checkout_opens_a_hosted_page_by_card_or_pix_automatico(client, stripe):
@@ -400,3 +404,145 @@ def test_sync_only_reads_the_account_own_session(client, stripe):
     for session_id in ("cs_1", "cs_unknown", "not-a-session", ""):
         refused = client.post("/api/billing/sync", json={"session_id": session_id}, headers=headers)
         assert refused.status_code == 404, session_id
+
+
+# --- Event passes ---
+
+
+@pytest.fixture()
+def plans_on(monkeypatch):
+    monkeypatch.setenv("WISHLY_PLANS_START", "2026-01-01T00:00:00+00:00")
+
+
+def _lists(client, headers):
+    return client.get("/api/lists", headers=headers).json()["lists"]
+
+
+def _paid_pass(user_id, target_id, kind="pass_list", session_id="cs_pass", status="paid"):
+    return {
+        "id": session_id,
+        "mode": "payment",
+        "client_reference_id": user_id,
+        "customer": "cus_123",
+        "payment_status": status,
+        "status": "complete",
+        "metadata": {"user_id": user_id, "kind": kind, "target_id": target_id},
+    }
+
+
+def test_offers_include_the_passes_but_need_plus_to_be_available(client, stripe, monkeypatch):
+    headers, _user = _auth(client)
+    monkeypatch.delenv("STRIPE_PRICE_PLUS_MONTHLY")
+    monkeypatch.delenv("STRIPE_PRICE_PLUS_YEARLY")
+    body = client.get("/api/billing/offers", headers=headers).json()
+    assert body["available"] is False
+    assert [offer["kind"] for offer in body["offers"]] == ["pass_list", "pass_santa"]
+
+
+def test_a_pass_checkout_is_a_one_off_payment_for_an_own_target(client, stripe):
+    headers, user = _auth(client)
+    list_id = _lists(client, headers)[0]["id"]
+    response = client.post("/api/billing/checkout", json={"kind": "pass_list", "target_id": list_id}, headers=headers)
+    assert response.status_code == 200, response.text
+    [sent] = stripe.posted("/checkout/sessions")
+    assert sent["mode"] == "payment"
+    assert sent["line_items[0][price]"] == "price_pl"
+    assert sent["metadata[target_id]"] == list_id and sent["metadata[kind]"] == "pass_list"
+    assert sent["payment_intent_data[metadata][user_id]"] == user["id"]
+    assert sent["cancel_url"] == f"https://wishly.example/list/{list_id}"
+    assert "payment_method_options[pix][mandate_options][payment_schedule]" not in sent
+
+    other, _other_user = _auth(client, "bia@example.com")
+    foreign = _lists(client, other)[0]["id"]
+    for body in ({"kind": "pass_list", "target_id": foreign}, {"kind": "pass_santa", "target_id": foreign}):
+        assert client.post("/api/billing/checkout", json=body, headers=headers).status_code == 404
+
+
+def test_a_paid_pass_takes_the_list_out_of_the_limits(client, stripe, plans_on):
+    headers, user = _auth(client)
+    first = _lists(client, headers)[0]["id"]
+    second = client.post("/api/lists", json={"name": "Casamento"}, headers=headers).json()["id"]
+    assert client.post("/api/lists", json={"name": "Chá"}, headers=headers).status_code == 402
+    assert client.post(f"/api/lists/{first}/share", headers=headers).status_code == 200
+    assert client.post(f"/api/lists/{second}/share", headers=headers).status_code == 402
+
+    event = {"id": "evt_p1", "type": "checkout.session.completed", "data": {"object": _paid_pass(user["id"], second)}}
+    assert _send(client, event).status_code == 200
+    # The list with a pass counts for nothing: it can be shared, and there is room for one more list.
+    assert client.post(f"/api/lists/{second}/share", headers=headers).status_code == 200
+    assert client.post("/api/lists", json={"name": "Chá"}, headers=headers).status_code == 201
+    plan = client.get("/api/me/plan", headers=headers).json()
+    assert plan["passes"][0]["kind"] == "list" and plan["passes"][0]["target_id"] == second
+    assert plan["usage"]["own_lists"] == 2 and plan["usage"]["shared_lists"] == 1
+    # A second pass for the same list is refused, and a repeated event adds nothing.
+    again = client.post("/api/billing/checkout", json={"kind": "pass_list", "target_id": second}, headers=headers)
+    assert again.status_code == 409
+    assert _send(client, event).json()["duplicate"] is True
+
+
+def test_a_pix_pass_is_granted_when_the_payment_settles(client, stripe, plans_on):
+    headers, user = _auth(client)
+    list_id = _lists(client, headers)[0]["id"]
+    unpaid = _paid_pass(user["id"], list_id, status="unpaid")
+    _send(client, {"id": "evt_a", "type": "checkout.session.completed", "data": {"object": unpaid}})
+    assert client.get("/api/me/plan", headers=headers).json()["passes"] == []
+    stripe.sessions["cs_pass"] = unpaid
+    waiting = client.post("/api/billing/sync", json={"session_id": "cs_pass"}, headers=headers).json()
+    assert waiting["pending"] is True and waiting["purchase"] == "pass_list" and waiting["target_id"] == list_id
+
+    paid = _paid_pass(user["id"], list_id)
+    _send(client, {"id": "evt_b", "type": "checkout.session.async_payment_succeeded", "data": {"object": paid}})
+    assert len(client.get("/api/me/plan", headers=headers).json()["passes"]) == 1
+    stripe.sessions["cs_pass"] = paid
+    assert client.post("/api/billing/sync", json={"session_id": "cs_pass"}, headers=headers).json()["pending"] is False
+
+
+def test_an_expired_pass_counts_again(client, stripe, plans_on):
+    from app import db
+
+    headers, user = _auth(client)
+    second = client.post("/api/lists", json={"name": "Casamento"}, headers=headers).json()["id"]
+    _send(
+        client,
+        {"id": "evt_p", "type": "checkout.session.completed", "data": {"object": _paid_pass(user["id"], second)}},
+    )
+    assert client.post("/api/lists", json={"name": "Chá"}, headers=headers).status_code == 201
+    with db.connect() as conn:
+        conn.execute("UPDATE event_passes SET expires_at = ?", ("2026-01-02T00:00:00+00:00",))
+    assert client.get("/api/me/plan", headers=headers).json()["usage"]["own_lists"] == 3
+    assert client.post("/api/lists", json={"name": "Outra"}, headers=headers).status_code == 402
+
+
+def test_a_secret_santa_pass_lifts_the_size_and_the_group_limit(client, stripe, plans_on):
+    headers, user = _auth(client)
+    names = [f"Pessoa {n}" for n in range(1, 9)]
+    group = client.post(
+        "/api/secret-santa/groups", json={"name": "Firma", "participants": names, "exclusions": []}, headers=headers
+    ).json()
+    add = f"/api/secret-santa/groups/{group['id']}/participants"
+    assert client.post(add, json={"name": "Nona"}, headers=headers).status_code == 402
+    pass_session = _paid_pass(user["id"], group["id"], kind="pass_santa")
+    _send(client, {"id": "evt_s", "type": "checkout.session.completed", "data": {"object": pass_session}})
+    assert client.post(add, json={"name": "Nona"}, headers=headers).status_code == 201
+    assert client.post(f"/api/secret-santa/{group['slug']}/join", json={"name": "Décima"}).status_code == 201
+    # The group with a pass no longer takes the one free slot.
+    other = client.post(
+        "/api/secret-santa/groups",
+        json={"name": "Família", "participants": names[:3], "exclusions": []},
+        headers=headers,
+    )
+    assert other.status_code == 201
+    granted = client.get("/api/me/plan", headers=headers).json()["passes"][0]
+    assert granted["kind"] == "santa" and granted["expires_at"] == group["delete_after"]
+
+
+def test_plus_subscribers_are_not_sold_a_pass(client, stripe):
+    from app import db
+
+    headers, user = _auth(client)
+    list_id = _lists(client, headers)[0]["id"]
+    until = (datetime.now(timezone.utc) + timedelta(days=20)).isoformat()
+    with db.connect() as conn:
+        conn.execute("UPDATE users SET plus_status = 'active', plus_until = ? WHERE id = ?", (until, user["id"]))
+    refused = client.post("/api/billing/checkout", json={"kind": "pass_list", "target_id": list_id}, headers=headers)
+    assert refused.status_code == 409
