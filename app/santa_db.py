@@ -343,3 +343,65 @@ def receiver_of(group_id: str, version: int, giver_id: str) -> str | None:
             (group_id, version, giver_id),
         ).fetchone()
     return row["receiver_id"] if row else None
+
+
+def claim(group_id: str, participant_id: str, token_hash: str) -> bool:
+    """Only the first person to pick a name gets it: the UPDATE runs only while it is unclaimed."""
+    with connect() as conn:
+        cursor = conn.execute(
+            """
+            UPDATE santa_participants SET claimed_at = ?, token_hash = ?
+            WHERE id = ? AND group_id = ? AND claimed_at IS NULL
+            """,
+            (utc_now(), token_hash, participant_id, group_id),
+        )
+        return cursor.rowcount > 0
+
+
+def join(group_id: str, name: str, token_hash: str) -> str:
+    now = utc_now()
+    participant_id = str(uuid4())
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO santa_participants (id, group_id, name, name_key, claimed_at, token_hash, viewed_version, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+            """,
+            (participant_id, group_id, name, name_key(name), now, token_hash, now),
+        )
+    return participant_id
+
+
+def participant_by_token(group_id: str, token_hash: str) -> SantaParticipant | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM santa_participants WHERE token_hash = ? AND group_id = ?",
+            (token_hash, group_id),
+        ).fetchone()
+    return row_to_participant(row) if row else None
+
+
+def mark_viewed(participant_id: str, version: int) -> None:
+    with connect() as conn:
+        conn.execute(
+            """
+            UPDATE santa_participants
+            SET viewed_version = ?, first_viewed_at = COALESCE(first_viewed_at, ?)
+            WHERE id = ?
+            """,
+            (version, utc_now(), participant_id),
+        )
+
+
+def release(group_id: str, participant_id: str) -> None:
+    """Frees a name for someone else: the token, e-mail and linked list go; the wishes stay."""
+    with connect() as conn:
+        conn.execute(
+            """
+            UPDATE santa_participants
+            SET claimed_at = NULL, token_hash = NULL, email = NULL, email_consent_at = NULL,
+                wishlist_list_id = NULL, first_viewed_at = NULL, viewed_version = 0
+            WHERE id = ? AND group_id = ?
+            """,
+            (participant_id, group_id),
+        )
