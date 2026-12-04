@@ -116,7 +116,7 @@ Participant (no session):
 
 E-mails (Resend, best effort, logs carry only the kind and the participant id): `santa-link` right after an address is saved, with `{PUBLIC_WEB_BASE}/g/{slug}#p={token}` (the token sits in the fragment, which never reaches a server); `santa-drawn` to everyone with an address after each draw, linking to the group without a token and never naming who anyone drew. Both state the deletion date.
 
-Retention: `delete_after` is the event date + 60 days, or the creation date + 120 days without one; a new event date recomputes it. Every read ignores an expired group.
+Retention: `delete_after` is the event date + 60 days, or the creation date + 120 days without one; a new event date recomputes it. Every read ignores an expired group. `POST /api/cron/santa-cleanup` (header `X-Cron-Secret` = `WISHLY_CRON_SECRET`, 404 while unset, not in OpenAPI) deletes expired groups and everything in them, and answers only `{"deleted": n}`. `.github/workflows/santa-cleanup.yml` calls it daily at 06:00 UTC.
 
 Rate limits per visitor IP: `WISHLY_SANTA_CREATE_RATE` (10/min, creating groups), `WISHLY_SANTA_JOIN_RATE` (60/min, claim and join), `WISHLY_SANTA_EMAIL_RATE` (5/min).
 

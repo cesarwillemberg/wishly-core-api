@@ -1,0 +1,27 @@
+# Deletes secret Santa groups past their deletion date (event + 60 days, or creation + 120 days).
+# 06:00 UTC is 03:00 in Brasília. GitHub schedules are best-effort; the API already hides expired
+# groups, so a late run only delays removing the rows.
+name: Secret Santa cleanup
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Skip when the secret is missing
+        env:
+          WISHLY_CRON_SECRET: ${{ secrets.WISHLY_CRON_SECRET }}
+        run: |
+          if [ -z "$WISHLY_CRON_SECRET" ]; then
+            echo "WISHLY_CRON_SECRET is not set; skipping."
+            exit 0
+          fi
+          curl --fail --silent --show-error --max-time 120 \
+            -X POST \
+            -H "X-Cron-Secret: $WISHLY_CRON_SECRET" \
+            "https://lista-desejos-backend.onrender.com/api/cron/santa-cleanup"

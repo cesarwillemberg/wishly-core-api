@@ -503,3 +503,22 @@ def set_email(participant_id: str, email: str | None) -> None:
             "UPDATE santa_participants SET email = ?, email_consent_at = ? WHERE id = ?",
             (email, utc_now() if email else None, participant_id),
         )
+
+
+def delete_expired_groups(now: str, *, batch: int = 500) -> int:
+    """Deletes groups past `delete_after`; participants, wishes, exclusions and pairs cascade."""
+    deleted = 0
+    while True:
+        with connect() as conn:
+            cursor = conn.execute(
+                """
+                DELETE FROM santa_groups WHERE id IN (
+                  SELECT id FROM santa_groups WHERE delete_after <= ? ORDER BY delete_after LIMIT ?
+                )
+                """,
+                (now, batch),
+            )
+            count = cursor.rowcount
+        deleted += max(count, 0)
+        if count < batch:
+            return deleted
