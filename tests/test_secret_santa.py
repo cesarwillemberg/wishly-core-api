@@ -190,3 +190,116 @@ def test_migration_016_upgrades_and_downgrades(tmp_path, monkeypatch):
     assert not santa_tables & tables()
     command.upgrade(cfg, "head")
     assert santa_tables <= tables()
+
+
+# --- Editing ---
+
+
+def _ids(group):
+    return {p["name"]: p["id"] for p in group["participants"]}
+
+
+def test_edit_group_fields_and_recompute_delete_after(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    event = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    url = f"/api/secret-santa/groups/{group['id']}"
+    changed = client.patch(
+        url,
+        json={"name": "Firma", "event_at": event, "budget_max_cents": 8000, "allow_self_join": False},
+        headers=headers,
+    ).json()
+    assert changed["name"] == "Firma"
+    assert changed["event_at"] == event
+    assert changed["delete_after"] == delete_after(event, group["created_at"])
+    assert changed["budget_max_cents"] == 8000 and changed["budget_min_cents"] is None
+    assert changed["allow_self_join"] is False
+
+    bad = client.patch(url, json={"budget_min_cents": 9000}, headers=headers)
+    assert bad.status_code == 400
+
+    cleared = client.patch(url, json={"event_at": None}, headers=headers).json()
+    assert cleared["event_at"] is None
+    assert cleared["delete_after"] == delete_after(None, group["created_at"])
+    assert cleared["name"] == "Firma"
+
+
+def test_add_rename_and_remove_people(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    base = f"/api/secret-santa/groups/{group['id']}/participants"
+    added = client.post(base, json={"name": "  Zeca  "}, headers=headers)
+    assert added.status_code == 201
+    assert "Zeca" in _ids(added.json())
+
+    duplicate = client.post(base, json={"name": "zeca"}, headers=headers)
+    assert duplicate.status_code == 409
+
+    zeca = _ids(added.json())["Zeca"]
+    renamed = client.patch(f"{base}/{zeca}", json={"name": "José"}, headers=headers).json()
+    assert "José" in _ids(renamed) and "Zeca" not in _ids(renamed)
+    taken = client.patch(f"{base}/{zeca}", json={"name": "ana"}, headers=headers)
+    assert taken.status_code == 409
+
+    removed = client.delete(f"{base}/{zeca}", headers=headers).json()
+    assert "José" not in _ids(removed)
+    assert client.delete(f"{base}/{zeca}", headers=headers).status_code == 404
+
+
+def test_group_is_capped_at_one_hundred(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers, participants=[f"P{i}" for i in range(100)])
+    response = client.post(
+        f"/api/secret-santa/groups/{group['id']}/participants", json={"name": "Mais um"}, headers=headers
+    )
+    assert response.status_code == 409
+
+
+def test_replace_exclusions(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    ids = _ids(group)
+    url = f"/api/secret-santa/groups/{group['id']}/exclusions"
+    pairs = [[ids["Ana"], ids["Bia"]], [ids["Bia"], ids["Ana"]]]
+    saved = client.put(url, json={"pairs": pairs}, headers=headers).json()
+    assert {(e["giver_id"], e["receiver_id"]) for e in saved["exclusions"]} == {tuple(p) for p in pairs}
+
+    other_headers, _ = _auth(client, "bia@example.com")
+    other = _create(client, other_headers)
+    foreign = _ids(other)["Ana"]
+    bad = client.put(url, json={"pairs": [[ids["Ana"], foreign]]}, headers=headers)
+    assert bad.status_code == 400
+    assert client.put(url, json={"pairs": [[ids["Ana"], ids["Ana"]]]}, headers=headers).status_code == 400
+
+    # Removing a person removes their exclusions.
+    after = client.delete(f"/api/secret-santa/groups/{group['id']}/participants/{ids['Bia']}", headers=headers)
+    assert after.json()["exclusions"] == []
+
+
+def test_people_and_exclusions_are_locked_after_the_draw(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    _db_execute("UPDATE santa_groups SET status = 'drawn', draw_version = 1 WHERE id = ?", (group["id"],))
+    base = f"/api/secret-santa/groups/{group['id']}"
+    ana = _ids(group)["Ana"]
+    assert client.post(f"{base}/participants", json={"name": "Zeca"}, headers=headers).status_code == 409
+    assert client.delete(f"{base}/participants/{ana}", headers=headers).status_code == 409
+    assert client.put(f"{base}/exclusions", json={"pairs": []}, headers=headers).status_code == 409
+    # Fixing a typo in a name or changing the date still works.
+    assert client.patch(f"{base}/participants/{ana}", json={"name": "Ana Paula"}, headers=headers).status_code == 200
+    assert client.patch(base, json={"name": "Outro nome"}, headers=headers).status_code == 200
+
+
+def test_delete_group_cascades(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers, exclusions=[[0, 1]])
+    other, _ = _auth(client, "bia@example.com")
+    assert client.delete(f"/api/secret-santa/groups/{group['id']}", headers=other).status_code == 404
+    assert client.delete(f"/api/secret-santa/groups/{group['id']}", headers=headers).status_code == 204
+    from app import db
+
+    with db.connect() as conn:
+        for table in ("santa_participants", "santa_exclusions"):
+            row = conn.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()
+            assert row["n"] == 0, table
+    assert client.get(f"/api/secret-santa/groups/{group['id']}", headers=headers).status_code == 404

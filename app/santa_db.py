@@ -184,3 +184,88 @@ def wishlist_flags(group_id: str) -> set[str]:
             (group_id,),
         ).fetchall()
     return {row["id"] for row in rows}
+
+
+_GROUP_COLUMNS = {
+    "name",
+    "event_at",
+    "budget_min_cents",
+    "budget_max_cents",
+    "allow_self_join",
+    "avoid_reciprocal",
+    "delete_after",
+}
+
+
+def update_group(group_id: str, changes: Mapping[str, Any]) -> None:
+    sets = {key: value for key, value in changes.items() if key in _GROUP_COLUMNS}
+    if not sets:
+        return
+    for key in ("allow_self_join", "avoid_reciprocal"):
+        if key in sets:
+            sets[key] = 1 if sets[key] else 0
+    assignments = ", ".join(f"{key} = ?" for key in sets)
+    with connect() as conn:
+        conn.execute(
+            f"UPDATE santa_groups SET {assignments}, updated_at = ? WHERE id = ?",
+            (*sets.values(), utc_now(), group_id),
+        )
+
+
+def delete_group(group_id: str, owner_id: str) -> bool:
+    with connect() as conn:
+        cursor = conn.execute("DELETE FROM santa_groups WHERE id = ? AND owner_id = ?", (group_id, owner_id))
+        return cursor.rowcount > 0
+
+
+def participant_count(group_id: str) -> int:
+    with connect() as conn:
+        row = conn.execute("SELECT COUNT(*) AS n FROM santa_participants WHERE group_id = ?", (group_id,)).fetchone()
+    return int(row["n"])
+
+
+def name_taken(group_id: str, name: str, *, except_id: str | None = None) -> bool:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT id FROM santa_participants WHERE group_id = ? AND name_key = ?",
+            (group_id, name_key(name)),
+        ).fetchone()
+    return row is not None and row["id"] != except_id
+
+
+def add_participant(group_id: str, name: str) -> str:
+    with connect() as conn:
+        return _insert_participant(conn, group_id, name, utc_now())
+
+
+def get_participant(group_id: str, participant_id: str) -> SantaParticipant | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM santa_participants WHERE id = ? AND group_id = ?",
+            (participant_id, group_id),
+        ).fetchone()
+    return row_to_participant(row) if row else None
+
+
+def rename_participant(group_id: str, participant_id: str, name: str) -> None:
+    with connect() as conn:
+        conn.execute(
+            "UPDATE santa_participants SET name = ?, name_key = ? WHERE id = ? AND group_id = ?",
+            (name, name_key(name), participant_id, group_id),
+        )
+
+
+def remove_participant(group_id: str, participant_id: str) -> None:
+    """Their exclusions, wishes and draw pairs go with them (foreign keys with cascade)."""
+    with connect() as conn:
+        conn.execute("DELETE FROM santa_participants WHERE id = ? AND group_id = ?", (participant_id, group_id))
+
+
+def replace_exclusions(group_id: str, pairs: Sequence[tuple[str, str]]) -> None:
+    with connect() as conn:
+        conn.execute("DELETE FROM santa_exclusions WHERE group_id = ?", (group_id,))
+        for giver, receiver in sorted(set(pairs)):
+            conn.execute(
+                "INSERT INTO santa_exclusions (group_id, giver_id, receiver_id) VALUES (?, ?, ?)",
+                (group_id, giver, receiver),
+            )
