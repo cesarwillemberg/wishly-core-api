@@ -54,6 +54,21 @@ def start(monkeypatch):
     monkeypatch.setenv("WISHLY_PLANS_START", START)
 
 
+@pytest.fixture()
+def shop(monkeypatch):
+    """Items can be added without reaching a store."""
+    from app.extractor import Extracted
+
+    monkeypatch.setattr("app.main.ensure_public_url", lambda url: url)
+    monkeypatch.setattr("app.main.extract_product", lambda url, **_: Extracted(status="failed", final_url=url))
+
+
+def _add_item(client, headers, list_id, name="Caneca"):
+    return client.post(
+        f"/api/lists/{list_id}/items", json={"url": "https://loja.example/p", "name": name}, headers=headers
+    )
+
+
 # --- Pure rules ---
 
 
@@ -186,3 +201,58 @@ def test_plan_route_is_published_and_other_routes_keep_their_schema():
     assert "plan" in schema["components"]["schemas"]["PublicUser"]["properties"]
     lists = schema["paths"]["/api/lists"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
     assert lists == {}
+
+
+# --- Own lists ---
+
+
+def _new_list(client, headers, name="Outra"):
+    return client.post("/api/lists", json={"name": name}, headers=headers)
+
+
+def test_free_accounts_own_at_most_two_lists_counting_minha_lista(client, start):
+    headers, _user_row = _auth(client)
+    assert _new_list(client, headers, "Natal").status_code == 201
+    refused = _new_list(client, headers, "Aniversário")
+    assert refused.status_code == 402
+    assert refused.json()["detail"] == "No plano grátis você pode ter até 2 listas. Conheça o Wishly Plus."
+    assert len(client.get("/api/lists", headers=headers).json()["lists"]) == 2
+
+
+def test_deleting_a_list_frees_the_slot(client, start):
+    headers, _user_row = _auth(client)
+    second = _new_list(client, headers).json()["id"]
+    assert _new_list(client, headers).status_code == 402
+    assert client.delete(f"/api/lists/{second}", headers=headers).status_code == 204
+    assert _new_list(client, headers).status_code == 201
+
+
+def test_a_bad_name_is_still_a_400_before_the_limit(client, start):
+    headers, _user_row = _auth(client)
+    _new_list(client, headers)
+    assert _new_list(client, headers, "   ").status_code == 400
+
+
+def test_legacy_accounts_keep_their_lists_but_create_no_more(client, start, shop, monkeypatch):
+    monkeypatch.delenv("WISHLY_PLANS_START", raising=False)
+    headers, user = _auth(client)
+    ids = [_new_list(client, headers, f"Lista {n}").json()["id"] for n in range(4)]
+    monkeypatch.setenv("WISHLY_PLANS_START", START)
+    _make_legacy(user["id"])
+    assert _new_list(client, headers).status_code == 402
+    for list_id in ids:
+        added = _add_item(client, headers, list_id)
+        assert added.status_code == 201, added.text
+        renamed = client.patch(f"/api/lists/{list_id}", json={"name": "Renomeada"}, headers=headers)
+        assert renamed.status_code == 200
+
+
+def test_no_list_limit_without_plans_start_or_with_plus(client, start, monkeypatch):
+    headers, user = _auth(client)
+    _give_plus(user["id"])
+    for n in range(3):
+        assert _new_list(client, headers, f"Plus {n}").status_code == 201
+    monkeypatch.delenv("WISHLY_PLANS_START", raising=False)
+    other, _other_user = _auth(client, "bia@example.com")
+    for n in range(3):
+        assert _new_list(client, other, f"Livre {n}").status_code == 201

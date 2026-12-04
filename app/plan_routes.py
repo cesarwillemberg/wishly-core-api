@@ -71,6 +71,13 @@ def plan_payload(user: User) -> JsonObject:
     }
 
 
+def require_list_slot(user: User) -> None:
+    """Before creating a list: the free plan owns at most `FREE_OWN_LISTS`, "Minha lista" included."""
+    limit = plans.limits_for(user).own_lists
+    if not plans.within(limit, plan_db.own_list_count(user["id"])):
+        raise limit_reached("own_lists")
+
+
 @router.get("/api/me/plan", response_model=PlanResponse)
 def get_plan(user: User = Depends(current_user)) -> JsonObject:
     return plan_payload(user)
