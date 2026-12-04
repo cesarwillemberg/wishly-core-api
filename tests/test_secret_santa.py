@@ -162,7 +162,7 @@ def test_secret_santa_models_are_in_openapi():
     group = schema["components"]["schemas"]["OrganizerGroup"]["properties"]
     assert "participants" in group and "delete_after" in group
     person = schema["components"]["schemas"]["OrganizerParticipant"]["properties"]
-    assert set(person) == {"id", "name", "claimed", "viewed", "has_wishlist"}
+    assert set(person) == {"id", "name", "claimed", "viewed", "has_wishlist", "is_me"}
     # Two models with one name get module-prefixed names, which would rename an existing schema.
     assert not [name for name in schema["components"]["schemas"] if name.startswith("app__")]
     assert "/api/secret-santa/{slug}/items/{item_id}/image" not in paths
@@ -948,3 +948,175 @@ def test_cleanup_deletes_only_expired_groups(client, monkeypatch):
         people = conn.execute("SELECT COUNT(*) AS n FROM santa_participants WHERE group_id = ?", (old["id"],))
         assert people.fetchone()["n"] == 0
     assert client.post(url, headers={"X-Cron-Secret": "segredo-do-cron"}).json() == {"deleted": 0}
+
+
+# --- The organizer taking part ---
+
+
+def test_organizer_can_be_in_the_group_from_the_start(client):
+    headers, user = _auth(client)
+    group = _create(client, headers, participants=["Olga", "Bia", "Caio"], organizer_index=0)
+    olga = next(p for p in group["participants"] if p["name"] == "Olga")
+    assert olga["is_me"] is True and olga["claimed"] is True
+    assert all(not p["is_me"] for p in group["participants"] if p["name"] != "Olga")
+    listed = client.get("/api/secret-santa/groups", headers=headers).json()["groups"][0]
+    assert (listed["joined"], listed["total"]) == (1, 3)
+
+    from app import db
+
+    with db.connect() as conn:
+        row = conn.execute("SELECT user_id, token_hash FROM santa_participants WHERE id = ?", (olga["id"],)).fetchone()
+    assert row["user_id"] == user["id"] and row["token_hash"] is None
+
+    public = client.get(f"/api/secret-santa/{group['slug']}").json()
+    assert {p["name"]: p["claimed"] for p in public["participants"]}["Olga"] is True
+    assert "is_me" not in str(public) and "user_id" not in str(public)
+    taken = client.post(f"/api/secret-santa/{group['slug']}/claim", json={"participant_id": olga["id"]})
+    assert taken.status_code == 409
+
+    released = client.post(f"/api/secret-santa/groups/{group['id']}/participants/{olga['id']}/release", headers=headers)
+    person = next(p for p in released.json()["participants"] if p["name"] == "Olga")
+    assert person["is_me"] is False and person["claimed"] is False
+
+
+def test_organizer_index_must_be_in_the_list(client):
+    headers, _ = _auth(client)
+    for index in (3, -1):
+        response = client.post(
+            "/api/secret-santa/groups",
+            json={"name": "Família", "participants": ["Ana", "Bia", "Caio"], "organizer_index": index},
+            headers=headers,
+        )
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Escolha você entre as pessoas do grupo."
+
+
+def test_migration_017_upgrades_and_downgrades(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("WISHLY_DB", raising=False)
+    path = tmp_path / "santa17.db"
+    monkeypatch.setenv("QUERO_DB", str(path))
+    root = Path(__file__).resolve().parents[1]
+    cfg = Config(str(root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(root / "alembic"))
+
+    def columns():
+        with sqlite3.connect(path) as conn:
+            return [row[1] for row in conn.execute("PRAGMA table_info(santa_participants)")]
+
+    command.upgrade(cfg, "head")
+    assert "user_id" in columns()
+    command.downgrade(cfg, "016_secret_santa")
+    assert "user_id" not in columns()
+    command.upgrade(cfg, "head")
+    assert "user_id" in columns()
+
+
+def test_organizer_says_which_person_they_are(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    ids = _ids(group)
+    url = f"/api/secret-santa/groups/{group['id']}/me"
+
+    def mine(body):
+        return [p["name"] for p in body["participants"] if p["is_me"]]
+
+    tied = client.put(url, json={"participant_id": ids["Ana"]}, headers=headers)
+    assert tied.status_code == 200 and mine(tied.json()) == ["Ana"]
+    assert next(p for p in tied.json()["participants"] if p["name"] == "Ana")["claimed"] is True
+    again = client.put(url, json={"participant_id": ids["Ana"]}, headers=headers)
+    assert again.status_code == 200 and mine(again.json()) == ["Ana"]
+
+    moved = client.put(url, json={"participant_id": ids["Caio"]}, headers=headers).json()
+    assert mine(moved) == ["Caio"]
+    assert next(p for p in moved["participants"] if p["name"] == "Ana")["claimed"] is False
+
+    _claim(client, group, "Bia")
+    refused = client.put(url, json={"participant_id": ids["Bia"]}, headers=headers)
+    assert refused.status_code == 409
+    assert refused.json()["detail"] == "Essa pessoa já entrou pelo link. Se for você, libere o nome antes."
+
+    _draw(client, headers, group)
+    untied = client.put(url, json={"participant_id": None}, headers=headers).json()
+    assert mine(untied) == []
+    assert next(p for p in untied["participants"] if p["name"] == "Caio")["claimed"] is False
+    assert not _keys(untied) & SECRET_KEYS
+
+    assert client.put(url, json={"participant_id": "nao-existe"}, headers=headers).status_code == 404
+    other, _ = _auth(client, "bia@example.com")
+    assert client.put(url, json={"participant_id": ids["Duda"]}, headers=other).status_code == 404
+
+
+def test_the_tied_account_opens_its_own_part_without_a_token(client):
+    from outbox import mails
+
+    headers, user = _auth(client)
+    group = _create(client, headers, participants=["Olga", "Bia", "Caio"], organizer_index=0)
+    slug = group["slug"]
+    me = client.get(f"/api/secret-santa/{slug}/me", headers=headers)
+    assert me.status_code == 200
+    assert me.json()["me"]["name"] == "Olga" and me.json()["via_account"] is True
+    assert me.json()["receiver"] is None
+
+    added = client.post(f"/api/secret-santa/{slug}/me/wishes", json={"title": "Livro"}, headers=headers)
+    assert added.status_code == 201
+    wish = added.json()["wishes"][0]["id"]
+    assert (
+        client.patch(
+            f"/api/secret-santa/{slug}/me/wishes/{wish}", json={"title": "Livro novo"}, headers=headers
+        ).status_code
+        == 200
+    )
+
+    email = client.put(
+        f"/api/secret-santa/{slug}/me/email", json={"email": "olga@pessoal.example", "consent": True}, headers=headers
+    )
+    assert email.status_code == 409
+    assert email.json()["detail"] == "Você entra pela sua conta do Wishly."
+
+    from app import db
+
+    found = db.create_list(user["id"], "Minha")
+    linked = client.put(f"/api/secret-santa/{slug}/me/list", json={"list_id": found["id"]}, headers=headers)
+    assert linked.status_code == 200 and linked.json()["me"]["list"]["name"] == "Minha"
+
+    drawn = _draw(client, headers, group).json()
+    after = client.get(f"/api/secret-santa/{slug}/me", headers=headers).json()
+    pairs = {giver: receiver for _, giver, receiver in _pairs(group["id"])}
+    names = {p["id"]: p["name"] for p in drawn["participants"]}
+    assert after["receiver"]["name"] == names[pairs[_ids(group)["Olga"]]]
+    seen = client.post(f"/api/secret-santa/{slug}/me/viewed", headers=headers)
+    assert seen.status_code == 200 and seen.json()["viewed"] is True
+    organizer = client.get(f"/api/secret-santa/groups/{group['id']}", headers=headers).json()
+    assert next(p for p in organizer["participants"] if p["name"] == "Olga")["viewed"] is True
+    # The organizer still sees only their own pair, and only through the participant route.
+    assert not _keys(organizer) & SECRET_KEYS
+    assert mails(kind="santa-drawn") == []
+
+
+def test_account_access_needs_the_tie(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers, participants=["Olga", "Bia", "Caio"])
+    slug = group["slug"]
+    # Not tied yet: the session alone opens nothing.
+    assert client.get(f"/api/secret-santa/{slug}/me", headers=headers).status_code == 403
+    other, _ = _auth(client, "bia@example.com")
+    assert client.get(f"/api/secret-santa/{slug}/me", headers=other).status_code == 403
+    broken = client.get(f"/api/secret-santa/{slug}/me", headers={"Authorization": "Bearer nada"})
+    assert broken.status_code == 403
+
+    olga = _ids(group)["Olga"]
+    client.put(f"/api/secret-santa/groups/{group['id']}/me", json={"participant_id": olga}, headers=headers)
+    assert client.get(f"/api/secret-santa/{slug}/me", headers=headers).status_code == 200
+    # A token always wins over the session.
+    bia = _claim(client, group, "Bia")
+    both = client.get(f"/api/secret-santa/{slug}/me", headers={**headers, "X-Participant-Token": bia})
+    assert both.json()["me"]["name"] == "Bia" and both.json()["via_account"] is False
+
+    client.post(f"/api/secret-santa/groups/{group['id']}/participants/{olga}/release", headers=headers)
+    assert client.get(f"/api/secret-santa/{slug}/me", headers=headers).status_code == 403

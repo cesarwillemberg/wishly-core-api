@@ -120,6 +120,17 @@ def current_user(authorization: str | None = Header(default=None)) -> User:
     return user
 
 
+def optional_account(authorization: str | None = Header(default=None)) -> User | None:
+    """The signed-in, confirmed account, or None. Never refuses: for routes that also work without one."""
+    if not authorization:
+        return None
+    try:
+        user = _user_from_token(authorization, pending=False)
+    except HTTPException:
+        return None
+    return user if user["email_verified"] else None
+
+
 def pending_user(authorization: str | None = Header(default=None)) -> User:
     """The account waiting for its e-mail code. Once confirmed, the pending token stops working."""
     user = _user_from_token(authorization, pending=True)

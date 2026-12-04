@@ -305,6 +305,8 @@ class SantaParticipant(TypedDict):
     first_viewed_at: str | None
     viewed_version: int
     created_at: str
+    # The Wishly account tied to this person (the organizer taking part), if any.
+    user_id: str | None
 
 
 class SantaWish(TypedDict):

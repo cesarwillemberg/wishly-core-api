@@ -53,6 +53,7 @@ def row_to_participant(row: Row) -> SantaParticipant:
         "first_viewed_at": row["first_viewed_at"],
         "viewed_version": int(row["viewed_version"] or 0),
         "created_at": row["created_at"],
+        "user_id": row["user_id"],
     }
 
 
@@ -79,8 +80,12 @@ def create_group(
     fields: Mapping[str, Any],
     names: Sequence[str],
     exclusions: Sequence[tuple[int, int]],
+    organizer_index: int | None = None,
 ) -> SantaGroup:
-    """Group, people and exclusions in one go. `exclusions` are (giver, receiver) indexes in `names`."""
+    """Group, people and exclusions in one go. `exclusions` are (giver, receiver) indexes in `names`.
+
+    `organizer_index` is the person who is the organizer: tied to their account and counted as joined.
+    """
     now = utc_now()
     group_id = str(uuid4())
     with connect() as conn:
@@ -107,6 +112,11 @@ def create_group(
             ),
         )
         ids = [_insert_participant(conn, group_id, name, now) for name in names]
+        if organizer_index is not None:
+            conn.execute(
+                "UPDATE santa_participants SET user_id = ?, claimed_at = ? WHERE id = ?",
+                (owner_id, now, ids[organizer_index]),
+            )
         for giver, receiver in set(exclusions):
             conn.execute(
                 "INSERT INTO santa_exclusions (group_id, giver_id, receiver_id) VALUES (?, ?, ?)",
@@ -394,12 +404,12 @@ def mark_viewed(participant_id: str, version: int) -> None:
 
 
 def release(group_id: str, participant_id: str) -> None:
-    """Frees a name for someone else: the token, e-mail and linked list go; the wishes stay."""
+    """Frees a name for someone else: the token, account, e-mail and linked list go; the wishes stay."""
     with connect() as conn:
         conn.execute(
             """
             UPDATE santa_participants
-            SET claimed_at = NULL, token_hash = NULL, email = NULL, email_consent_at = NULL,
+            SET claimed_at = NULL, token_hash = NULL, user_id = NULL, email = NULL, email_consent_at = NULL,
                 wishlist_list_id = NULL, first_viewed_at = NULL, viewed_version = 0
             WHERE id = ? AND group_id = ?
             """,
@@ -522,3 +532,55 @@ def delete_expired_groups(now: str, *, batch: int = 500) -> int:
         deleted += max(count, 0)
         if count < batch:
             return deleted
+
+
+def _untie(conn: Any, group_id: str, user_id: str) -> None:
+    """Unties the account. A person who never claimed by link becomes a free name again."""
+    conn.execute(
+        """
+        UPDATE santa_participants
+        SET claimed_at = NULL, first_viewed_at = NULL, viewed_version = 0, wishlist_list_id = NULL
+        WHERE group_id = ? AND user_id = ? AND token_hash IS NULL
+        """,
+        (group_id, user_id),
+    )
+    conn.execute("UPDATE santa_participants SET user_id = NULL WHERE group_id = ? AND user_id = ?", (group_id, user_id))
+
+
+def set_account_participant(group_id: str, user_id: str, participant_id: str | None) -> bool:
+    """Ties the account to `participant_id` (or unties it with None). False when that person already
+    joined by link or belongs to someone else. One person per account in each group, so a new choice
+    moves the tie."""
+    now = utc_now()
+    with connect() as conn:
+        if participant_id is None:
+            _untie(conn, group_id, user_id)
+            return True
+        current = conn.execute(
+            "SELECT id FROM santa_participants WHERE group_id = ? AND user_id = ?", (group_id, user_id)
+        ).fetchone()
+        if current is not None and current["id"] == participant_id:
+            return True
+        target = conn.execute(
+            "SELECT claimed_at, token_hash, user_id FROM santa_participants WHERE id = ? AND group_id = ?",
+            (participant_id, group_id),
+        ).fetchone()
+        if target is None or target["token_hash"] is not None or target["claimed_at"] is not None:
+            return False
+        _untie(conn, group_id, user_id)
+        cursor = conn.execute(
+            """
+            UPDATE santa_participants SET user_id = ?, claimed_at = ?
+            WHERE id = ? AND group_id = ? AND claimed_at IS NULL AND token_hash IS NULL
+            """,
+            (user_id, now, participant_id, group_id),
+        )
+        return cursor.rowcount > 0
+
+
+def participant_by_account(group_id: str, user_id: str) -> SantaParticipant | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM santa_participants WHERE group_id = ? AND user_id = ?", (group_id, user_id)
+        ).fetchone()
+    return row_to_participant(row) if row else None
