@@ -34,6 +34,7 @@ from app import db
 from app import pii
 from app.account_routes import auth_payload, notify_password_changed, public_user, router as account_router
 from app.account_rules import clean_new_password
+from app.billing_routes import router as billing_router
 from app.plan_routes import (
     require_list_slot,
     require_member_slot,
@@ -1060,6 +1061,7 @@ app = FastAPI(title="Wishly", lifespan=lifespan)
 app.router.route_class = _JsonRoute
 app.include_router(account_router)
 app.include_router(plan_router)
+app.include_router(billing_router)
 app.include_router(santa_router)
 
 

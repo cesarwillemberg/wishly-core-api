@@ -105,6 +105,8 @@ invite_limiter = RateLimiter(_limit_from_env("WISHLY_INVITE_RATE", 5))
 santa_create_limiter = RateLimiter(_limit_from_env("WISHLY_SANTA_CREATE_RATE", 10))
 santa_join_limiter = RateLimiter(_limit_from_env("WISHLY_SANTA_JOIN_RATE", 60))
 santa_email_limiter = RateLimiter(_limit_from_env("WISHLY_SANTA_EMAIL_RATE", 5))
+# Opening Stripe Checkout or the customer portal: each one is a call to Stripe.
+billing_limiter = RateLimiter(_limit_from_env("WISHLY_BILLING_RATE", 10))
 
 
 def _forwarded_client(request: Request) -> tuple[str | None, str]:
@@ -190,3 +192,7 @@ def limit_santa_join(request: Request) -> None:
 
 def limit_santa_email(request: Request) -> None:
     _enforce(santa_email_limiter, request, "santa-email", "Muitos e-mails seguidos. Espere um minuto e tente de novo.")
+
+
+def limit_billing(request: Request) -> None:
+    _enforce(billing_limiter, request, "billing", "Muitas tentativas seguidas. Espere um minuto e tente de novo.")
