@@ -124,6 +124,46 @@ Rate limits per visitor IP: `WISHLY_SANTA_CREATE_RATE` (10/min, creating groups)
 
 The draw checks feasibility with a bipartite matching, then runs a randomized backtracking search (`secrets.SystemRandom`), and falls back to a randomized matching, so a feasible group always draws. It does not choose uniformly among every valid draw.
 
+## Plans and Wishly Plus
+
+Code: `app/plans.py` (pure rules), `app/plan_db.py` (counts), `app/plan_routes.py` (`GET /api/me/plan`, `PUT /api/me/plan/editable-lists` and the guards), `app/billing.py` (the Stripe REST calls through httpx, API version `2026-04-22.dahlia` pinned, and the webhook signature), `app/billing_db.py`, `app/billing_routes.py`, migration `018_billing`. Tests: `tests/test_plans.py`, `tests/test_billing.py` (Stripe is an `httpx.MockTransport`).
+
+Nothing is limited until `WISHLY_PLANS_START` (an ISO date-time) is set and reached. Accounts created before it are legacy: they keep everything and only stop creating past the limits.
+
+| Free plan | Limit | Checked in |
+| --- | --- | --- |
+| Own lists ("Minha lista" counts) | 2 | `post_list` |
+| Own lists shared (public link, invite link, member or live e-mail invite) | 1 | share and invite routes; a list already shared is free; revoking frees it |
+| Lists of other people joined | 1 (the joiner's plan) | invite accept, adding a member; a role change is free |
+| Secret Santa groups organized, live and before the event | 1 | `create_group` |
+| People per group (the organizer counts) | 8 (100 with Plus) | create, add, join by link |
+
+A limit answers `402` with a pt-BR message, never `401`. When the owner adds someone who is at their own limit, the answer is `409` naming the other person's limit. Someone joining a full group by link gets `409 "O grupo está cheio. Avise o organizador."`.
+
+After Plus ends (and only for accounts that are not legacy), lists past the free limits are read-only: `_access` refuses editor actions, rename and list settings with `402 "Esta lista está só para leitura…"`. Removing items, deleting the list, revoking links, removing members, leaving and reserving stay open. The two oldest own lists stay editable unless the person picks others (`PUT /api/me/plan/editable-lists`); for lists of other people, the first one joined. `GET /api/lists` and the list snapshot carry `writable`.
+
+Stripe: `GET /api/billing/offers` (prices read from Stripe, kept an hour; `available: false` without `STRIPE_SECRET_KEY`), `POST /api/billing/checkout {kind: plus_monthly|plus_yearly}` (hosted Checkout, `card` and `pix` with Pix Automático `mandate_options`), `POST /api/billing/portal`, `POST /api/billing/sync {session_id}` (back from Checkout, reads the session from Stripe, only the account's own) and `POST /api/billing/webhook` (not in OpenAPI). Each event id is stored in `billing_events` and applied once; every event re-reads the subscription from Stripe, so late or out-of-order events cannot bring back an old state. Plus lasts until the end of the paid period plus 3 days (`active`/`trialing`), or 7 days from the start of an unpaid period (`past_due`). `plus_ended_at` records when it ran out.
+
+Stripe dashboard setup (test mode first): products with the prices below in BRL; a webhook endpoint at `{API}/api/billing/webhook` on API version `2026-04-22.dahlia` with the events `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.paid` and `invoice.payment_failed` (`mandate.updated` is only logged); the customer portal turned on with cancellation. Env vars: `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_PLUS_MONTHLY`, `STRIPE_PRICE_PLUS_YEARLY`, `WISHLY_PLANS_START`, and optionally `WISHLY_BILLING_RATE` (10/min). The Render host sits behind a Cloudflare challenge; if Stripe's webhooks are refused there, `/api/billing/sync` still turns Plus on when the person comes back, and the fix is a relay on Vercel.
+
+### Prices and how they were set
+
+Consulted on 2026-12-04 at stripe.com/br/pricing and stripe.com/br/billing/pricing: domestic card 3.99% + R$ 0.39 per one-off payment, card through Billing 3.99% + R$ 0.50, +2% for international cards, Billing 0.7% of the billed volume, R$ 55 per dispute. The Pix fee is not published on those pages; the card fee is used for every sale, which covers it.
+
+price = (net ÷ (1 − 0.275) + fixed + 0.55) ÷ (1 − fee − 0.01 − 0.02), rounded up to the next R$ X,90.
+
+- Plus: fee 6.69% (3.99% card + 2% international + 0.7% Billing), fixed R$ 0.50. Passes: fee 5.99%, fixed R$ 0.39.
+- Reserves: 1% of sales lost to disputes (R$ 0.55 per sale plus 1% of the price), 2% refunded within the 7 days of the consumer code (Stripe keeps its fee on refunds). Income tax: 27.5% (worst case for a person).
+
+| Product | Net | Price |
+| --- | --- | --- |
+| Plus monthly | R$ 6,90 | R$ 11,90 |
+| Plus yearly | R$ 59,00 | R$ 91,90 |
+| List pass (12 months) | R$ 19,90 | R$ 31,90 |
+| Secret Santa pass | R$ 9,90 | R$ 16,90 |
+
+Operating rules: refund instead of answering a dispute (answering costs R$ 55, returned only when won, more than any of these prices); keep Smart Disputes off (30% of each won dispute). When a fee changes, recompute and change the price in the Stripe dashboard; the code only holds the price ids. The site shows the prices it reads from `/api/billing/offers` and falls back to the table above.
+
 ## Price-drop alerts
 
 Every successful price read is stored in `price_history`. When a price falls at least 1% below the last read (same currency), owners and editors get a bell notification: “{item} baixou de R$ 1.065,16 para R$ 499,90 (-53%).”

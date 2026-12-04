@@ -405,8 +405,10 @@ def register(body: RegisterBody, _: None = Depends(limit_auth)) -> JsonObject:
     password = rules.clean_new_password(body.password, email=email)
     if not (body.accept_terms and body.accept_privacy):
         raise HTTPException(400, "Aceite os Termos de Uso e a Política de Privacidade para continuar.")
-    if body.terms_version != rules.TERMS_VERSION or body.privacy_version != rules.PRIVACY_VERSION:
+    versions = rules.accepted_versions(body.terms_version, body.privacy_version)
+    if versions is None:
         raise HTTPException(400, "Os termos foram atualizados. Recarregue a página e aceite de novo.")
+    terms_version, privacy_version = versions
     try:
         user = db.register_user(
             email,
@@ -416,8 +418,8 @@ def register(body: RegisterBody, _: None = Depends(limit_auth)) -> JsonObject:
                 "full_name": full_name,
                 "birth_date": birth_date,
                 "gender": gender,
-                "terms_version": rules.TERMS_VERSION,
-                "privacy_version": rules.PRIVACY_VERSION,
+                "terms_version": terms_version,
+                "privacy_version": privacy_version,
             },
             address=address,
             cpf_cipher=(lambda user_id: pii.encrypt_cpf(cpf, user_id)) if cpf else None,
