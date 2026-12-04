@@ -1015,3 +1015,38 @@ def test_migration_017_upgrades_and_downgrades(tmp_path, monkeypatch):
     assert "user_id" not in columns()
     command.upgrade(cfg, "head")
     assert "user_id" in columns()
+
+
+def test_organizer_says_which_person_they_are(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    ids = _ids(group)
+    url = f"/api/secret-santa/groups/{group['id']}/me"
+
+    def mine(body):
+        return [p["name"] for p in body["participants"] if p["is_me"]]
+
+    tied = client.put(url, json={"participant_id": ids["Ana"]}, headers=headers)
+    assert tied.status_code == 200 and mine(tied.json()) == ["Ana"]
+    assert next(p for p in tied.json()["participants"] if p["name"] == "Ana")["claimed"] is True
+    again = client.put(url, json={"participant_id": ids["Ana"]}, headers=headers)
+    assert again.status_code == 200 and mine(again.json()) == ["Ana"]
+
+    moved = client.put(url, json={"participant_id": ids["Caio"]}, headers=headers).json()
+    assert mine(moved) == ["Caio"]
+    assert next(p for p in moved["participants"] if p["name"] == "Ana")["claimed"] is False
+
+    _claim(client, group, "Bia")
+    refused = client.put(url, json={"participant_id": ids["Bia"]}, headers=headers)
+    assert refused.status_code == 409
+    assert refused.json()["detail"] == "Essa pessoa já entrou pelo link. Se for você, libere o nome antes."
+
+    _draw(client, headers, group)
+    untied = client.put(url, json={"participant_id": None}, headers=headers).json()
+    assert mine(untied) == []
+    assert next(p for p in untied["participants"] if p["name"] == "Caio")["claimed"] is False
+    assert not _keys(untied) & SECRET_KEYS
+
+    assert client.put(url, json={"participant_id": "nao-existe"}, headers=headers).status_code == 404
+    other, _ = _auth(client, "bia@example.com")
+    assert client.put(url, json={"participant_id": ids["Duda"]}, headers=other).status_code == 404

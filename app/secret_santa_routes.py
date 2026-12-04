@@ -253,6 +253,14 @@ class LinkListBody(BaseModel):
     list_id: str | None = None
 
 
+class OwnParticipantBody(BaseModel):
+    """The person who is the organizer, or null to say none of them is."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    participant_id: str | None = None
+
+
 class DrawBody(BaseModel):
     """`expected_version` is the `draw_version` the organizer saw, so two clicks draw only once."""
 
@@ -530,6 +538,17 @@ def reopen_group(group_id: str, user: User = Depends(current_user)) -> JsonObjec
     if not santa_db.reopen(group["id"]):
         raise HTTPException(409, "O grupo já está aberto para editar.")
     return organizer_group(owned_group(group_id, user))
+
+
+@router.put("/api/secret-santa/groups/{group_id}/me", response_model=OrganizerGroup)
+def set_own_participant(group_id: str, body: OwnParticipantBody, user: User = Depends(current_user)) -> JsonObject:
+    """ "Esse sou eu" / "Não sou eu": ties the organizer's account to a person of the group."""
+    group = owned_group(group_id, user)
+    if body.participant_id is not None:
+        owned_participant(group, body.participant_id)
+    if not santa_db.set_account_participant(group["id"], user["id"], body.participant_id):
+        raise HTTPException(409, "Essa pessoa já entrou pelo link. Se for você, libere o nome antes.")
+    return organizer_group(group)
 
 
 @router.post("/api/secret-santa/groups/{group_id}/participants/{participant_id}/release", response_model=OrganizerGroup)
