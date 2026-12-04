@@ -101,6 +101,10 @@ forgot_email_limiter = RateLimiter(_limit_from_env("WISHLY_FORGOT_EMAIL_RATE", 5
 scrape_limiter = RateLimiter(_limit_from_env("WISHLY_SCRAPE_RATE", 30))
 account_limiter = RateLimiter(_limit_from_env("WISHLY_ACCOUNT_RATE", 10))
 invite_limiter = RateLimiter(_limit_from_env("WISHLY_INVITE_RATE", 5))
+# Secret Santa: creating groups, claiming or adding a name on a public link, and e-mails to participants.
+santa_create_limiter = RateLimiter(_limit_from_env("WISHLY_SANTA_CREATE_RATE", 10))
+santa_join_limiter = RateLimiter(_limit_from_env("WISHLY_SANTA_JOIN_RATE", 60))
+santa_email_limiter = RateLimiter(_limit_from_env("WISHLY_SANTA_EMAIL_RATE", 5))
 
 
 def _forwarded_client(request: Request) -> tuple[str | None, str]:
@@ -174,3 +178,15 @@ def limit_scrape(request: Request) -> None:
 
 def limit_invite(request: Request) -> None:
     _enforce(invite_limiter, request, "invite", "Muitos convites por e-mail. Espere um minuto e tente de novo.")
+
+
+def limit_santa_create(request: Request) -> None:
+    _enforce(santa_create_limiter, request, "santa-create", "Muitos grupos seguidos. Espere um minuto e tente de novo.")
+
+
+def limit_santa_join(request: Request) -> None:
+    _enforce(santa_join_limiter, request, "santa-join", "Muitas tentativas seguidas. Espere um minuto e tente de novo.")
+
+
+def limit_santa_email(request: Request) -> None:
+    _enforce(santa_email_limiter, request, "santa-email", "Muitos e-mails seguidos. Espere um minuto e tente de novo.")

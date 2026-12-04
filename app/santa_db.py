@@ -1,0 +1,186 @@
+"""Database operations for secret Santa groups (SQLite and Postgres, through `app.db.connect`).
+
+Every read ignores a group whose `delete_after` has passed, so the retention date holds even
+before the cleanup removes the rows.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+from uuid import uuid4
+
+from app.db import connect, utc_now
+from app.rows import SantaGroup, SantaParticipant
+from app.santa_rules import delete_after, name_key
+
+Row = Any
+
+
+def row_to_group(row: Row) -> SantaGroup:
+    return {
+        "id": row["id"],
+        "owner_id": row["owner_id"],
+        "slug": row["slug"],
+        "name": row["name"],
+        "event_at": row["event_at"],
+        "budget_min_cents": row["budget_min_cents"],
+        "budget_max_cents": row["budget_max_cents"],
+        "allow_self_join": bool(row["allow_self_join"]),
+        "avoid_reciprocal": bool(row["avoid_reciprocal"]),
+        "status": "drawn" if row["status"] == "drawn" else "draft",
+        "draw_version": int(row["draw_version"] or 0),
+        "relaxed": bool(row["relaxed"]),
+        "drawn_at": row["drawn_at"],
+        "delete_after": row["delete_after"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def row_to_participant(row: Row) -> SantaParticipant:
+    return {
+        "id": row["id"],
+        "group_id": row["group_id"],
+        "name": row["name"],
+        "name_key": row["name_key"],
+        "claimed_at": row["claimed_at"],
+        "token_hash": row["token_hash"],
+        "email": row["email"],
+        "email_consent_at": row["email_consent_at"],
+        "wishlist_list_id": row["wishlist_list_id"],
+        "first_viewed_at": row["first_viewed_at"],
+        "viewed_version": int(row["viewed_version"] or 0),
+        "created_at": row["created_at"],
+    }
+
+
+def slug_taken(slug: str) -> bool:
+    with connect() as conn:
+        return conn.execute("SELECT 1 FROM santa_groups WHERE slug = ?", (slug,)).fetchone() is not None
+
+
+def _insert_participant(conn: Any, group_id: str, name: str, now: str) -> str:
+    participant_id = str(uuid4())
+    conn.execute(
+        """
+        INSERT INTO santa_participants (id, group_id, name, name_key, viewed_version, created_at)
+        VALUES (?, ?, ?, ?, 0, ?)
+        """,
+        (participant_id, group_id, name, name_key(name), now),
+    )
+    return participant_id
+
+
+def create_group(
+    owner_id: str,
+    slug: str,
+    fields: Mapping[str, Any],
+    names: Sequence[str],
+    exclusions: Sequence[tuple[int, int]],
+) -> SantaGroup:
+    """Group, people and exclusions in one go. `exclusions` are (giver, receiver) indexes in `names`."""
+    now = utc_now()
+    group_id = str(uuid4())
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO santa_groups (
+              id, owner_id, slug, name, event_at, budget_min_cents, budget_max_cents, allow_self_join,
+              avoid_reciprocal, status, draw_version, relaxed, delete_after, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 0, 0, ?, ?, ?)
+            """,
+            (
+                group_id,
+                owner_id,
+                slug,
+                fields["name"],
+                fields.get("event_at"),
+                fields.get("budget_min_cents"),
+                fields.get("budget_max_cents"),
+                1 if fields.get("allow_self_join", True) else 0,
+                1 if fields.get("avoid_reciprocal") else 0,
+                delete_after(fields.get("event_at"), now),
+                now,
+                now,
+            ),
+        )
+        ids = [_insert_participant(conn, group_id, name, now) for name in names]
+        for giver, receiver in set(exclusions):
+            conn.execute(
+                "INSERT INTO santa_exclusions (group_id, giver_id, receiver_id) VALUES (?, ?, ?)",
+                (group_id, ids[giver], ids[receiver]),
+            )
+    found = group_for_owner(group_id, owner_id)
+    assert found is not None
+    return found
+
+
+def groups_for_owner(owner_id: str) -> list[tuple[SantaGroup, int, int]]:
+    """Each live group with how many people claimed a name and how many there are."""
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT santa_groups.*,
+                   (SELECT COUNT(*) FROM santa_participants AS p
+                    WHERE p.group_id = santa_groups.id AND p.claimed_at IS NOT NULL) AS joined_count,
+                   (SELECT COUNT(*) FROM santa_participants AS p
+                    WHERE p.group_id = santa_groups.id) AS total_count
+            FROM santa_groups
+            WHERE owner_id = ? AND delete_after > ?
+            ORDER BY created_at DESC
+            """,
+            (owner_id, utc_now()),
+        ).fetchall()
+    return [(row_to_group(row), int(row["joined_count"]), int(row["total_count"])) for row in rows]
+
+
+def group_for_owner(group_id: str, owner_id: str) -> SantaGroup | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM santa_groups WHERE id = ? AND owner_id = ? AND delete_after > ?",
+            (group_id, owner_id, utc_now()),
+        ).fetchone()
+    return row_to_group(row) if row else None
+
+
+def group_by_slug(slug: str) -> SantaGroup | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM santa_groups WHERE slug = ? AND delete_after > ?",
+            (slug, utc_now()),
+        ).fetchone()
+    return row_to_group(row) if row else None
+
+
+def participants(group_id: str) -> list[SantaParticipant]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM santa_participants WHERE group_id = ? ORDER BY created_at, name_key",
+            (group_id,),
+        ).fetchall()
+    return [row_to_participant(row) for row in rows]
+
+
+def exclusions(group_id: str) -> list[tuple[str, str]]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT giver_id, receiver_id FROM santa_exclusions WHERE group_id = ? ORDER BY giver_id, receiver_id",
+            (group_id,),
+        ).fetchall()
+    return [(row["giver_id"], row["receiver_id"]) for row in rows]
+
+
+def wishlist_flags(group_id: str) -> set[str]:
+    """Ids of the people who have at least one wish or a linked Wishly list."""
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT p.id FROM santa_participants AS p
+            WHERE p.group_id = ?
+              AND (p.wishlist_list_id IS NOT NULL
+                   OR EXISTS (SELECT 1 FROM santa_wishes AS w WHERE w.participant_id = p.id))
+            """,
+            (group_id,),
+        ).fetchall()
+    return {row["id"] for row in rows}

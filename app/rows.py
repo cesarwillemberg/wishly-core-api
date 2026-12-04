@@ -264,3 +264,54 @@ class ScrapeReport(TypedDict):
     since: str
     total: int
     domains: list[DomainReport]
+
+
+SantaStatus = Literal["draft", "drawn"]
+
+
+class SantaGroup(TypedDict):
+    """A secret Santa group. Only its organizer (`owner_id`) manages it."""
+
+    id: str
+    owner_id: str
+    slug: str
+    name: str
+    event_at: str | None
+    budget_min_cents: int | None
+    budget_max_cents: int | None
+    allow_self_join: bool
+    avoid_reciprocal: bool
+    status: SantaStatus
+    draw_version: int
+    relaxed: bool
+    drawn_at: str | None
+    delete_after: str
+    created_at: str
+    updated_at: str
+
+
+class SantaParticipant(TypedDict):
+    """A person in a group. `token_hash` and `email` never reach the organizer."""
+
+    id: str
+    group_id: str
+    name: str
+    name_key: str
+    claimed_at: str | None
+    token_hash: str | None
+    email: str | None
+    email_consent_at: str | None
+    wishlist_list_id: str | None
+    first_viewed_at: str | None
+    viewed_version: int
+    created_at: str
+
+
+class SantaWish(TypedDict):
+    id: str
+    participant_id: str
+    title: str
+    url: str | None
+    price_cents: int | None
+    position: int
+    created_at: str

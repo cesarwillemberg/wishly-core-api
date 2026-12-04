@@ -34,6 +34,7 @@ from app import db
 from app import pii
 from app.account_routes import auth_payload, notify_password_changed, public_user, router as account_router
 from app.account_rules import clean_new_password
+from app.secret_santa_routes import router as santa_router
 from app.auth import current_user, hash_password, jwt_secret, remembered, verify_password
 from app.extractor import (
     NOT_FOUND_MESSAGE,
@@ -1047,6 +1048,7 @@ class _JsonRoute(APIRoute):
 app = FastAPI(title="Wishly", lifespan=lifespan)
 app.router.route_class = _JsonRoute
 app.include_router(account_router)
+app.include_router(santa_router)
 
 
 @app.middleware("http")
