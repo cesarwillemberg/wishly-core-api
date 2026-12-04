@@ -303,3 +303,123 @@ def test_delete_group_cascades(client):
             row = conn.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()
             assert row["n"] == 0, table
     assert client.get(f"/api/secret-santa/groups/{group['id']}", headers=headers).status_code == 404
+
+
+# --- Drawing ---
+
+
+def _pairs(group_id):
+    from app import db
+
+    with db.connect() as conn:
+        rows = conn.execute(
+            "SELECT draw_version, giver_id, receiver_id FROM santa_assignments WHERE group_id = ?", (group_id,)
+        ).fetchall()
+    return [(row["draw_version"], row["giver_id"], row["receiver_id"]) for row in rows]
+
+
+def _draw(client, headers, group, *, redo=False, version=None):
+    expected = group["draw_version"] if version is None else version
+    return client.post(
+        f"/api/secret-santa/groups/{group['id']}/draw",
+        json={"expected_version": expected, "redo": redo},
+        headers=headers,
+    )
+
+
+def test_draw_once_per_version(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    first = _draw(client, headers, group)
+    assert first.status_code == 200, first.text
+    drawn = first.json()
+    assert drawn["status"] == "drawn" and drawn["draw_version"] == 1 and drawn["drawn_at"]
+    assert not _keys(drawn) & SECRET_KEYS
+
+    again = _draw(client, headers, group)
+    assert again.status_code == 409
+    assert again.json()["detail"] == "O sorteio já foi feito. Atualize a página."
+    pairs = _pairs(group["id"])
+    assert len(pairs) == 5 and {version for version, _, _ in pairs} == {1}
+    assert sorted(giver for _, giver, _ in pairs) == sorted(p["id"] for p in group["participants"])
+    assert all(giver != receiver for _, giver, receiver in pairs)
+
+
+def test_redraw_replaces_the_pairs(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    drawn = _draw(client, headers, group).json()
+    # Without `redo`, a drawn group refuses.
+    assert _draw(client, headers, drawn).status_code == 409
+    redone = _draw(client, headers, drawn, redo=True)
+    assert redone.status_code == 200
+    assert redone.json()["draw_version"] == 2
+    assert {version for version, _, _ in _pairs(group["id"])} == {2}
+    assert len(_pairs(group["id"])) == 5
+
+
+def test_draw_respects_exclusions(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers, participants=NAMES[:4], exclusions=[[0, 1], [1, 0], [2, 3], [3, 2]])
+    ids = _ids(group)
+    for _ in range(5):
+        group = _draw(client, headers, group, redo=group["status"] == "drawn").json()
+        pairs = {(giver, receiver) for _, giver, receiver in _pairs(group["id"])}
+        assert (ids["Ana"], ids["Bia"]) not in pairs and (ids["Bia"], ids["Ana"]) not in pairs
+        assert (ids["Caio"], ids["Duda"]) not in pairs and (ids["Duda"], ids["Caio"]) not in pairs
+
+
+def test_impossible_draw_names_the_person(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers, participants=["Ana", "Bia", "Caio"], exclusions=[[0, 1], [0, 2]])
+    response = _draw(client, headers, group)
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Ana não pode tirar ninguém. Tire uma restrição."
+    assert _pairs(group["id"]) == []
+    assert client.get(f"/api/secret-santa/groups/{group['id']}", headers=headers).json()["status"] == "draft"
+
+
+def test_relaxed_draw_is_reported(client):
+    headers, _ = _auth(client)
+    # Ana can only give to Bia and Bia only to Ana: a direct swap is unavoidable.
+    group = _create(
+        client,
+        headers,
+        participants=["Ana", "Bia", "Caio", "Duda"],
+        exclusions=[[0, 2], [0, 3], [1, 2], [1, 3]],
+        avoid_reciprocal=True,
+    )
+    drawn = _draw(client, headers, group).json()
+    assert drawn["relaxed"] is True
+
+
+def test_draw_needs_three_people(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers, participants=["Ana", "Bia"])
+    response = _draw(client, headers, group)
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Chame pelo menos 3 pessoas para sortear."
+
+
+def test_reopen_clears_pairs_and_allows_editing(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    drawn = _draw(client, headers, group).json()
+    url = f"/api/secret-santa/groups/{group['id']}"
+    reopened = client.post(f"{url}/reopen", headers=headers)
+    assert reopened.status_code == 200
+    body = reopened.json()
+    assert body["status"] == "draft" and body["draw_version"] == drawn["draw_version"] and not body["relaxed"]
+    assert _pairs(group["id"]) == []
+    assert client.post(f"{url}/reopen", headers=headers).status_code == 409
+    assert client.post(f"{url}/participants", json={"name": "Zeca"}, headers=headers).status_code == 201
+    again = _draw(client, headers, body)
+    assert again.status_code == 200 and again.json()["draw_version"] == 2
+
+
+def test_draw_is_only_for_the_owner(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    other, _ = _auth(client, "bia@example.com")
+    assert _draw(client, other, group).status_code == 404
+    assert client.post(f"/api/secret-santa/groups/{group['id']}/reopen", headers=other).status_code == 404
