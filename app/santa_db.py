@@ -494,3 +494,12 @@ def item_on_linked_list(group_id: str, item_id: str) -> Item | None:
             (item_id, group_id),
         ).fetchone()
     return get_item(item_id) if row else None
+
+
+def set_email(participant_id: str, email: str | None) -> None:
+    """Saves the address with the moment consent was given, or removes both."""
+    with connect() as conn:
+        conn.execute(
+            "UPDATE santa_participants SET email = ?, email_consent_at = ? WHERE id = ?",
+            (email, utc_now() if email else None, participant_id),
+        )

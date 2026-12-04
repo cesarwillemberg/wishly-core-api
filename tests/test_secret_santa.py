@@ -804,3 +804,109 @@ def test_unlink_release_and_deleted_list(client):
     with db.connect() as conn:
         row = conn.execute("SELECT wishlist_list_id FROM santa_participants WHERE id = ?", (ana,)).fetchone()
     assert row["wishlist_list_id"] is None
+
+
+# --- E-mails ---
+
+
+def test_personal_link_and_draw_notice_by_email(client):
+    from outbox import last_link, mails
+
+    headers, _ = _auth(client)
+    event = _iso(datetime.now(timezone.utc) + timedelta(days=20))
+    group = _create(client, headers, event_at=event, budget_max_cents=10000)
+    tokens = {name: _claim(client, group, name) for name in NAMES[:5]}
+    url = f"/api/secret-santa/{group['slug']}/me/email"
+    ana = {"X-Participant-Token": tokens["Ana"]}
+
+    refused = client.put(url, json={"email": "ana@pessoal.example"}, headers=ana)
+    assert refused.status_code == 400
+    assert refused.json()["detail"] == "Marque a opção para receber por e-mail."
+    assert client.put(url, json={"email": "nao-e-email", "consent": True}, headers=ana).status_code == 400
+    assert mails() == []
+
+    saved = client.put(url, json={"email": "Ana@Pessoal.example", "consent": True}, headers=ana)
+    assert saved.status_code == 200 and saved.json()["me"]["has_email"] is True
+    link = last_link("ana@pessoal.example", kind="santa-link")
+    assert link == f"https://wishly.example/g/{group['slug']}#p={tokens['Ana']}"
+    sent = mails(kind="santa-link")[0]
+    assert "serão apagados em" in sent["text"] and "60 dias depois do evento" in sent["text"]
+    assert "até R$ 100,00" in sent["text"]
+
+    client.put(
+        url, json={"email": "bia@pessoal.example", "consent": True}, headers={"X-Participant-Token": tokens["Bia"]}
+    )
+    organizer_view = client.get(f"/api/secret-santa/groups/{group['id']}", headers=headers).json()
+    assert "pessoal.example" not in str(organizer_view)
+
+    drawn = _draw(client, headers, group).json()
+    notices = mails(kind="santa-drawn")
+    assert sorted(m["to"] for m in notices) == ["ana@pessoal.example", "bia@pessoal.example"]
+    names = set(NAMES[:5])
+    for notice in notices:
+        assert f"https://wishly.example/g/{group['slug']}" in notice["text"]
+        assert "#p=" not in notice["text"]
+        own = "Ana" if notice["to"].startswith("ana") else "Bia"
+        # The notice greets the person but never names anyone else in the group.
+        assert not [name for name in names - {own} if name in notice["text"] or name in notice["html"]]
+
+    _draw(client, headers, drawn, redo=True)
+    assert len(mails(kind="santa-drawn")) == 4
+    assert not [m for m in mails() if m["to"] == "ana@example.com"]
+
+
+def test_remove_email_and_release_clears_it(client):
+    from outbox import mails
+
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    tokens = {name: _claim(client, group, name) for name in ("Ana", "Bia")}
+    url = f"/api/secret-santa/{group['slug']}/me/email"
+    for name, token in tokens.items():
+        client.put(
+            url,
+            json={"email": f"{name.lower()}@pessoal.example", "consent": True},
+            headers={"X-Participant-Token": token},
+        )
+
+    removed = client.delete(url, headers={"X-Participant-Token": tokens["Ana"]})
+    assert removed.json()["me"]["has_email"] is False
+    client.post(f"/api/secret-santa/groups/{group['id']}/participants/{_ids(group)['Bia']}/release", headers=headers)
+    from app import db
+
+    with db.connect() as conn:
+        rows = conn.execute("SELECT email, email_consent_at FROM santa_participants").fetchall()
+    assert all(row["email"] is None and row["email_consent_at"] is None for row in rows)
+    _draw(client, headers, group)
+    assert mails(kind="santa-drawn") == []
+
+
+def test_email_text_helpers():
+    from app.rows import SantaGroup
+    from app.santa_mail import budget_line, delete_notice, long_date
+
+    def group(low=None, high=None) -> SantaGroup:
+        return SantaGroup(
+            id="g",
+            owner_id="u",
+            slug="s",
+            name="Família",
+            event_at=None,
+            budget_min_cents=low,
+            budget_max_cents=high,
+            allow_self_join=True,
+            avoid_reciprocal=False,
+            status="draft",
+            draw_version=0,
+            relaxed=False,
+            drawn_at=None,
+            delete_after="2027-04-02T12:00:00+00:00",
+            created_at="2026-12-03T12:00:00+00:00",
+            updated_at="2026-12-03T12:00:00+00:00",
+        )
+
+    assert long_date("2027-02-09T02:00:00+00:00") == "8 de fevereiro de 2027"
+    assert budget_line(group(5000, 123456)) == "R$ 50,00 a R$ 1.234,56"
+    assert budget_line(group(5000)) == "a partir de R$ 50,00"
+    assert budget_line(group()) is None
+    assert delete_notice(group()).endswith("em 2 de abril de 2027 (120 dias depois da criação).")

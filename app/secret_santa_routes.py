@@ -15,15 +15,18 @@ import hmac
 import secrets
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict
 
 from app import db, santa_db
 from app import santa_rules as rules
+from app.account_mail import send_account_email
+from app.account_routes import clean_email, web_base
 from app.santa_links import santa_image_path
+from app.santa_mail import drawn_email, personal_link_email
 from app.auth import current_user
-from app.limit import limit_santa_create, limit_santa_join
+from app.limit import limit_santa_create, limit_santa_email, limit_santa_join
 from app.rows import SantaGroup, SantaParticipant, SantaWish, User
 from app.santa_draw import MIN_PEOPLE, DrawError
 
@@ -224,6 +227,14 @@ class WishBody(BaseModel):
 
 class WishListResponse(BaseModel):
     wishes: list[Wish]
+
+
+class EmailBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    email: str | None = None
+    # Must be true: the checkbox starts unticked and the person ticks it.
+    consent: bool | None = None
 
 
 class LinkListBody(BaseModel):
@@ -467,8 +478,27 @@ def _impossible_message(error: DrawError, names: dict[str, str]) -> str:
     return "Não dá para sortear com essas restrições. Tire alguma e tente de novo."
 
 
+def _send_drawn_emails(group: SantaGroup, people: list[SantaParticipant], background: BackgroundTasks) -> None:
+    """One notice per person who gave an address, per draw version. It never names who they drew."""
+    web = web_base()
+    link = f"{web}/g/{group['slug']}"
+    for person in people:
+        if not person["email"] or not person["email_consent_at"]:
+            continue
+        background.add_task(
+            send_account_email,
+            person["email"],
+            drawn_email(group, name=person["name"], link=link, web=web),
+            kind="santa-drawn",
+            user_id=person["id"],
+            idempotency_key=f"santa-draw/{group['id']}/{group['draw_version']}/{person['id']}",
+        )
+
+
 @router.post("/api/secret-santa/groups/{group_id}/draw", response_model=OrganizerGroup)
-def draw_group(group_id: str, body: DrawBody, user: User = Depends(current_user)) -> JsonObject:
+def draw_group(
+    group_id: str, body: DrawBody, background: BackgroundTasks, user: User = Depends(current_user)
+) -> JsonObject:
     group = owned_group(group_id, user)
     people = santa_db.participants(group["id"])
     if len(people) < MIN_PEOPLE:
@@ -478,7 +508,9 @@ def draw_group(group_id: str, body: DrawBody, user: User = Depends(current_user)
         raise HTTPException(409, "O sorteio já foi feito. Atualize a página.")
     if isinstance(result, DrawError):
         raise HTTPException(400, _impossible_message(result, {person["id"]: person["name"] for person in people}))
-    return organizer_group(owned_group(group_id, user))
+    drawn = owned_group(group_id, user)
+    _send_drawn_emails(drawn, people, background)
+    return organizer_group(drawn)
 
 
 @router.post("/api/secret-santa/groups/{group_id}/reopen", response_model=OrganizerGroup)
@@ -724,6 +756,50 @@ def unlink_list(slug: str, x_participant_token: str | None = Header(default=None
     group = public_group(slug)
     person = participant_for(group, x_participant_token)
     santa_db.set_linked_list(person["id"], None)
+    updated = santa_db.get_participant(group["id"], person["id"])
+    assert updated is not None
+    return me_payload(group, updated)
+
+
+# --- E-mail for the personal link and the draw notice ---
+
+
+@router.put("/api/secret-santa/{slug}/me/email", response_model=MeResponse)
+def save_email(
+    slug: str,
+    body: EmailBody,
+    background: BackgroundTasks,
+    x_participant_token: str | None = Header(default=None),
+    _: None = Depends(limit_santa_email),
+) -> JsonObject:
+    group = public_group(slug)
+    person = participant_for(group, x_participant_token)
+    if body.consent is not True:
+        raise HTTPException(400, "Marque a opção para receber por e-mail.")
+    email = clean_email(body.email)
+    santa_db.set_email(person["id"], email)
+    assert x_participant_token is not None
+    web = web_base()
+    # The fragment never reaches a server, so the token stays out of every access log.
+    link = f"{web}/g/{group['slug']}#p={x_participant_token}"
+    background.add_task(
+        send_account_email,
+        email,
+        personal_link_email(group, name=person["name"], link=link, web=web),
+        kind="santa-link",
+        user_id=person["id"],
+        idempotency_key=f"santa-link/{person['id']}/{token_digest(x_participant_token)[:16]}/{token_digest(email)[:8]}",
+    )
+    updated = santa_db.get_participant(group["id"], person["id"])
+    assert updated is not None
+    return me_payload(group, updated)
+
+
+@router.delete("/api/secret-santa/{slug}/me/email", response_model=MeResponse)
+def remove_email(slug: str, x_participant_token: str | None = Header(default=None)) -> JsonObject:
+    group = public_group(slug)
+    person = participant_for(group, x_participant_token)
+    santa_db.set_email(person["id"], None)
     updated = santa_db.get_participant(group["id"], person["id"])
     assert updated is not None
     return me_payload(group, updated)
