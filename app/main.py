@@ -34,6 +34,9 @@ from app import db
 from app import pii
 from app.account_routes import auth_payload, notify_password_changed, public_user, router as account_router
 from app.account_rules import clean_new_password
+from app import santa_db
+from app.santa_links import valid_santa_image
+from app.santa_rules import valid_slug
 from app.secret_santa_routes import router as santa_router
 from app.auth import current_user, hash_password, jwt_secret, remembered, verify_password
 from app.extractor import (
@@ -989,7 +992,9 @@ def _enable_info_logs() -> None:
 # Image routes download from the store, which can take 30 s. Holding the request
 # connection meanwhile let a list page full of images drain the Postgres pool, so
 # their few queries each check out and return a connection on their own.
-_STORE_IMAGE_PATH = re.compile(r"/api/(?:items/[^/]+|share/[^/]+/items/[^/]+|email/items/[^/]+)/image")
+_STORE_IMAGE_PATH = re.compile(
+    r"/api/(?:items/[^/]+|share/[^/]+/items/[^/]+|email/items/[^/]+|secret-santa/[^/]+/items/[^/]+)/image"
+)
 
 
 def _needs_db(request: Request) -> bool:
@@ -2156,6 +2161,20 @@ def shared_item_image(token: str, item_id: str) -> Response:
     if item is None:
         raise HTTPException(404, "Imagem indisponível.")
     return _image_response(item)
+
+
+@app.get("/api/secret-santa/{slug}/items/{item_id}/image", include_in_schema=False)
+def santa_item_image(slug: str, item_id: str, v: str = "", sig: str = "") -> Response:
+    # A photo from a Wishly list linked to a secret Santa group, for the person who drew its owner.
+    # No session: only a link signed for this group, item and photo. Every refusal is the same 404.
+    group = santa_db.group_by_slug(slug) if valid_slug(slug) else None
+    item = santa_db.item_on_linked_list(group["id"], item_id) if group else None
+    if group is None or item is None or not valid_santa_image(slug, item_id, item["image_url"], v, sig):
+        raise HTTPException(404, "Imagem indisponível.")
+    try:
+        return _image_response(item)
+    except HTTPException as exc:
+        raise HTTPException(404, "Imagem indisponível.") from exc
 
 
 @app.get("/api/email/items/{item_id}/image", include_in_schema=False)

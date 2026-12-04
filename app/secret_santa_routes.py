@@ -19,8 +19,9 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict
 
-from app import santa_db
+from app import db, santa_db
 from app import santa_rules as rules
+from app.santa_links import santa_image_path
 from app.auth import current_user
 from app.limit import limit_santa_create, limit_santa_join
 from app.rows import SantaGroup, SantaParticipant, SantaWish, User
@@ -223,6 +224,15 @@ class WishBody(BaseModel):
 
 class WishListResponse(BaseModel):
     wishes: list[Wish]
+
+
+class LinkListBody(BaseModel):
+    """Sent through the signed-in BFF, which cannot forward custom headers, so the token is in the body."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    participant_token: str | None = None
+    list_id: str | None = None
 
 
 class DrawBody(BaseModel):
@@ -546,7 +556,27 @@ def wishes_of(person: SantaParticipant) -> list[JsonObject]:
 
 
 def linked_list_of(group: SantaGroup, person: SantaParticipant) -> JsonObject | None:
-    return None
+    """The participant's Wishly list, without purchased items or anything about reservations."""
+    list_id = person["wishlist_list_id"]
+    found = santa_db.linked_list(list_id) if list_id else None
+    if found is None:
+        return None
+    name, items = found
+    return {
+        "name": name,
+        "items": [
+            {
+                "id": item["id"],
+                "name": item["name"],
+                # Old items without a link carry a placeholder URL; the web only links http(s).
+                "url": item["url"] or None,
+                "price": item["price"],
+                "currency": item["currency"],
+                "image": santa_image_path(group["slug"], item["id"], item["image_url"]),
+            }
+            for item in items
+        ],
+    }
 
 
 def me_payload(group: SantaGroup, person: SantaParticipant) -> JsonObject:
@@ -671,3 +701,29 @@ def delete_wish(slug: str, wish_id: str, x_participant_token: str | None = Heade
     person = participant_for(public_group(slug), x_participant_token)
     santa_db.delete_wish(_my_wish(person, wish_id)["id"])
     return {"wishes": wishes_of(person)}
+
+
+# --- A Wishly list as the participant's wishes ---
+
+
+@router.put("/api/secret-santa/{slug}/me/list", response_model=MeResponse)
+def link_list(slug: str, body: LinkListBody, user: User = Depends(current_user)) -> JsonObject:
+    """Needs both the Wishly session (the list must be the account's own) and the participant token."""
+    group = public_group(slug)
+    person = participant_for(group, body.participant_token)
+    if not body.list_id or db.get_owned_list(body.list_id, user["id"]) is None:
+        raise HTTPException(404, "Lista não encontrada.")
+    santa_db.set_linked_list(person["id"], body.list_id)
+    updated = santa_db.get_participant(group["id"], person["id"])
+    assert updated is not None
+    return me_payload(group, updated)
+
+
+@router.delete("/api/secret-santa/{slug}/me/list", response_model=MeResponse)
+def unlink_list(slug: str, x_participant_token: str | None = Header(default=None)) -> JsonObject:
+    group = public_group(slug)
+    person = participant_for(group, x_participant_token)
+    santa_db.set_linked_list(person["id"], None)
+    updated = santa_db.get_participant(group["id"], person["id"])
+    assert updated is not None
+    return me_payload(group, updated)

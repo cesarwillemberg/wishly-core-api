@@ -670,3 +670,137 @@ def test_wishes_belong_to_their_owner(client):
 
     with db.connect() as conn:
         assert conn.execute("SELECT COUNT(*) AS n FROM santa_wishes").fetchone()["n"] == 0
+
+
+# --- Linked Wishly list ---
+
+
+def _list_with_items(user_id, name="Casa nova"):
+    from app import db
+
+    found = db.create_list(user_id, name)
+    items = [
+        db.insert_item(
+            found["id"],
+            {
+                "name": title,
+                "url": f"https://loja.example/{index}",
+                "image_url": f"https://img.loja.example/{index}.jpg",
+                "price": price,
+                "currency": "BRL",
+                "status": "ok",
+            },
+        )
+        for index, (title, price) in enumerate([("Panela", 199.9), ("Toalha", 59.0), ("Vaso", 80.0)])
+    ]
+    _db_execute("UPDATE items SET purchased = 1 WHERE id = ?", (items[2]["id"],))
+    return found, items
+
+
+def _drawer_of(client, group, tokens, name):
+    for other, token in tokens.items():
+        receiver = _me(client, group["slug"], token).json()["receiver"]
+        if receiver and receiver["name"] == name:
+            return other
+    raise AssertionError(name)
+
+
+def test_link_a_wishly_list_and_the_drawer_sees_it_with_photos(client, monkeypatch):
+    organizer, _ = _auth(client)
+    group = _create(client, organizer, participants=["Ana", "Bia", "Caio"])
+    tokens = {name: _claim(client, group, name) for name in ("Ana", "Bia", "Caio")}
+    ana_headers, ana_user = _auth(client, "ana.lista@example.com")
+    found, items = _list_with_items(ana_user["id"])
+
+    url = f"/api/secret-santa/{group['slug']}/me/list"
+    linked = client.put(url, json={"participant_token": tokens["Ana"], "list_id": found["id"]}, headers=ana_headers)
+    assert linked.status_code == 200, linked.text
+    me = linked.json()["me"]
+    assert me["list_id"] == found["id"]
+    assert me["list"]["name"] == "Casa nova"
+    assert [item["name"] for item in me["list"]["items"]] == ["Panela", "Toalha"]
+
+    organizer_view = client.get(f"/api/secret-santa/groups/{group['id']}", headers=organizer).json()
+    assert {p["name"]: p["has_wishlist"] for p in organizer_view["participants"]}["Ana"] is True
+
+    _draw(client, organizer, group)
+    drawer = _drawer_of(client, group, tokens, "Ana")
+    receiver = _me(client, group["slug"], tokens[drawer]).json()["receiver"]
+    shown = receiver["list"]["items"]
+    assert [(item["name"], item["price"], item["currency"]) for item in shown] == [
+        ("Panela", 199.9, "BRL"),
+        ("Toalha", 59.0, "BRL"),
+    ]
+    assert not {"reserved", "reserved_label", "purchased", "reserved_by"} & _keys(receiver)
+
+    monkeypatch.setattr(
+        "app.main.fetch_image", lambda url, referer=None, timeout=15.0: (b"\xff\xd8\xffjpeg", "image/jpeg")
+    )
+    monkeypatch.setattr("app.main._image_cache", __import__("collections").OrderedDict())
+    photo = client.get(shown[0]["image"])
+    assert photo.status_code == 200 and photo.content.startswith(b"\xff\xd8\xff")
+
+    base, _, query = shown[0]["image"].partition("?")
+    assert client.get(base + "?" + query.replace("sig=", "sig=0")).status_code == 404
+    assert client.get(base).status_code == 404
+    other_item = shown[0]["image"].replace(items[0]["id"], items[2]["id"])
+    assert client.get(other_item).status_code == 404
+
+
+def test_only_own_lists_can_be_linked(client):
+    organizer, _ = _auth(client)
+    group = _create(client, organizer)
+    token = _claim(client, group, "Ana")
+    ana_headers, ana_user = _auth(client, "ana.lista@example.com")
+    bia_headers, bia_user = _auth(client, "bia.lista@example.com")
+    bias_list, _ = _list_with_items(bia_user["id"], "Da Bia")
+    url = f"/api/secret-santa/{group['slug']}/me/list"
+
+    assert (
+        client.put(url, json={"participant_token": token, "list_id": bias_list["id"]}, headers=ana_headers).status_code
+        == 404
+    )
+    _db_execute(
+        "INSERT INTO list_members (id, list_id, user_id, role, created_at) VALUES ('m-1', ?, ?, 'editor', '2026-01-01')",
+        (bias_list["id"], ana_user["id"]),
+    )
+    assert (
+        client.put(url, json={"participant_token": token, "list_id": bias_list["id"]}, headers=ana_headers).status_code
+        == 404
+    )
+    # Without a Wishly session, or with someone else's participant token.
+    assert client.put(url, json={"participant_token": token, "list_id": bias_list["id"]}).status_code == 401
+    assert (
+        client.put(
+            url, json={"participant_token": "errado", "list_id": bias_list["id"]}, headers=bia_headers
+        ).status_code
+        == 403
+    )
+
+
+def test_unlink_release_and_deleted_list(client):
+    organizer, _ = _auth(client)
+    group = _create(client, organizer)
+    token = _claim(client, group, "Ana")
+    ana_headers, ana_user = _auth(client, "ana.lista@example.com")
+    found, _ = _list_with_items(ana_user["id"])
+    url = f"/api/secret-santa/{group['slug']}/me/list"
+    body = {"participant_token": token, "list_id": found["id"]}
+
+    client.put(url, json=body, headers=ana_headers)
+    unlinked = client.delete(url, headers={"X-Participant-Token": token})
+    assert unlinked.status_code == 200 and unlinked.json()["me"]["list"] is None
+
+    client.put(url, json=body, headers=ana_headers)
+    assert client.delete(f"/api/lists/{found['id']}", headers=ana_headers).status_code in {200, 204}
+    assert _me(client, group["slug"], token).json()["me"]["list_id"] is None
+
+    second, _ = _list_with_items(ana_user["id"], "Outra")
+    client.put(url, json={"participant_token": token, "list_id": second["id"]}, headers=ana_headers)
+    ana = _ids(group)["Ana"]
+    client.post(f"/api/secret-santa/groups/{group['id']}/participants/{ana}/release", headers=organizer)
+    from app import db
+
+    with db.connect() as conn:
+        row = conn.execute("SELECT wishlist_list_id FROM santa_participants WHERE id = ?", (ana,)).fetchone()
+    assert row["wishlist_list_id"] is None

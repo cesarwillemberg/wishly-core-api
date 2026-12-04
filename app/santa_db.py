@@ -10,8 +10,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 from uuid import uuid4
 
-from app.db import connect, utc_now
-from app.rows import SantaGroup, SantaParticipant, SantaWish
+from app.db import connect, get_item, list_items, utc_now
+from app.rows import Item, SantaGroup, SantaParticipant, SantaWish
 from app.santa_draw import DrawError, DrawResult, draw
 from app.santa_rules import delete_after, name_key
 
@@ -464,3 +464,33 @@ def update_wish(wish_id: str, title: str, url: str | None, price_cents: int | No
 def delete_wish(wish_id: str) -> None:
     with connect() as conn:
         conn.execute("DELETE FROM santa_wishes WHERE id = ?", (wish_id,))
+
+
+def set_linked_list(participant_id: str, list_id: str | None) -> None:
+    with connect() as conn:
+        conn.execute("UPDATE santa_participants SET wishlist_list_id = ? WHERE id = ?", (list_id, participant_id))
+
+
+def linked_list(list_id: str) -> tuple[str, list[Item]] | None:
+    """Name and items still to buy of a linked Wishly list, in the list's manual order."""
+    with connect() as conn:
+        row = conn.execute("SELECT name FROM lists WHERE id = ?", (list_id,)).fetchone()
+    if row is None:
+        return None
+    items = [item for item in list_items(list_id) if not item["purchased"]]
+    items.sort(key=lambda item: (item["position"], item["created_at"]))
+    return row["name"], items
+
+
+def item_on_linked_list(group_id: str, item_id: str) -> Item | None:
+    """The item, when it is on a list that someone in this group linked."""
+    with connect() as conn:
+        row = conn.execute(
+            """
+            SELECT 1 FROM items
+            JOIN santa_participants AS p ON p.wishlist_list_id = items.list_id
+            WHERE items.id = ? AND p.group_id = ?
+            """,
+            (item_id, group_id),
+        ).fetchone()
+    return get_item(item_id) if row else None
