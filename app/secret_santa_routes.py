@@ -13,13 +13,14 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict
 
 from app import santa_db
 from app import santa_rules as rules
 from app.auth import current_user
 from app.limit import limit_santa_create
-from app.rows import SantaGroup, User
+from app.rows import SantaGroup, SantaParticipant, User
 
 JsonObject = dict[str, Any]
 router = APIRouter()
@@ -93,6 +94,31 @@ class CreateGroupBody(BaseModel):
     exclusions: list[tuple[int, int]] = []
 
 
+class UpdateGroupBody(BaseModel):
+    """Only the fields sent change. `event_at: null` removes the date."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    name: str | None = None
+    event_at: str | None = None
+    budget_min_cents: int | None = None
+    budget_max_cents: int | None = None
+    allow_self_join: bool | None = None
+    avoid_reciprocal: bool | None = None
+
+
+class ParticipantBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str | None = None
+
+
+class ExclusionsBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    pairs: list[tuple[str, str]] = []
+
+
 # --- Helpers ---
 
 
@@ -148,6 +174,18 @@ def owned_group(group_id: str, user: User) -> SantaGroup:
     found = santa_db.group_for_owner(group_id, user["id"])
     if found is None:
         raise HTTPException(404, _GROUP_NOT_FOUND)
+    return found
+
+
+def require_draft(group: SantaGroup) -> None:
+    if group["status"] != "draft":
+        raise HTTPException(409, "Reabra o grupo para editar.")
+
+
+def owned_participant(group: SantaGroup, participant_id: str) -> SantaParticipant:
+    found = santa_db.get_participant(group["id"], participant_id)
+    if found is None:
+        raise HTTPException(404, "Pessoa não encontrada.")
     return found
 
 
@@ -216,3 +254,80 @@ def create_group(
 @router.get("/api/secret-santa/groups/{group_id}", response_model=OrganizerGroup)
 def get_group(group_id: str, user: User = Depends(current_user)) -> JsonObject:
     return organizer_group(owned_group(group_id, user))
+
+
+@router.patch("/api/secret-santa/groups/{group_id}", response_model=OrganizerGroup)
+def update_group(group_id: str, body: UpdateGroupBody, user: User = Depends(current_user)) -> JsonObject:
+    group = owned_group(group_id, user)
+    sent = body.model_fields_set
+    changes: JsonObject = {}
+    if "name" in sent:
+        changes["name"] = rules.clean_group_name(body.name)
+    if "event_at" in sent:
+        event_at = rules.clean_event_at(body.event_at)
+        changes["event_at"] = event_at
+        changes["delete_after"] = rules.delete_after(event_at, group["created_at"])
+    if "budget_min_cents" in sent or "budget_max_cents" in sent:
+        low = body.budget_min_cents if "budget_min_cents" in sent else group["budget_min_cents"]
+        high = body.budget_max_cents if "budget_max_cents" in sent else group["budget_max_cents"]
+        changes["budget_min_cents"], changes["budget_max_cents"] = rules.clean_budget(low, high)
+    if "allow_self_join" in sent and body.allow_self_join is not None:
+        changes["allow_self_join"] = body.allow_self_join
+    if "avoid_reciprocal" in sent and body.avoid_reciprocal is not None:
+        changes["avoid_reciprocal"] = body.avoid_reciprocal
+    santa_db.update_group(group["id"], changes)
+    return organizer_group(owned_group(group_id, user))
+
+
+@router.delete("/api/secret-santa/groups/{group_id}", status_code=204)
+def delete_group(group_id: str, user: User = Depends(current_user)) -> Response:
+    owned_group(group_id, user)
+    santa_db.delete_group(group_id, user["id"])
+    return Response(status_code=204)
+
+
+@router.post("/api/secret-santa/groups/{group_id}/participants", status_code=201, response_model=OrganizerGroup)
+def add_participant(group_id: str, body: ParticipantBody, user: User = Depends(current_user)) -> JsonObject:
+    group = owned_group(group_id, user)
+    require_draft(group)
+    name = rules.clean_participant_name(body.name)
+    if santa_db.participant_count(group["id"]) >= rules.MAX_PARTICIPANTS:
+        raise HTTPException(409, f"O grupo já tem {rules.MAX_PARTICIPANTS} pessoas.")
+    if santa_db.name_taken(group["id"], name):
+        raise HTTPException(409, f"Já tem alguém com o nome {name}.")
+    santa_db.add_participant(group["id"], name)
+    return organizer_group(group)
+
+
+@router.patch("/api/secret-santa/groups/{group_id}/participants/{participant_id}", response_model=OrganizerGroup)
+def rename_participant(
+    group_id: str, participant_id: str, body: ParticipantBody, user: User = Depends(current_user)
+) -> JsonObject:
+    group = owned_group(group_id, user)
+    person = owned_participant(group, participant_id)
+    name = rules.clean_participant_name(body.name)
+    if santa_db.name_taken(group["id"], name, except_id=person["id"]):
+        raise HTTPException(409, f"Já tem alguém com o nome {name}.")
+    santa_db.rename_participant(group["id"], person["id"], name)
+    return organizer_group(group)
+
+
+@router.delete("/api/secret-santa/groups/{group_id}/participants/{participant_id}", response_model=OrganizerGroup)
+def remove_participant(group_id: str, participant_id: str, user: User = Depends(current_user)) -> JsonObject:
+    group = owned_group(group_id, user)
+    require_draft(group)
+    person = owned_participant(group, participant_id)
+    santa_db.remove_participant(group["id"], person["id"])
+    return organizer_group(group)
+
+
+@router.put("/api/secret-santa/groups/{group_id}/exclusions", response_model=OrganizerGroup)
+def replace_exclusions(group_id: str, body: ExclusionsBody, user: User = Depends(current_user)) -> JsonObject:
+    group = owned_group(group_id, user)
+    require_draft(group)
+    ids = {person["id"] for person in santa_db.participants(group["id"])}
+    for giver, receiver in body.pairs:
+        if giver not in ids or receiver not in ids or giver == receiver:
+            raise HTTPException(400, "Revise as restrições: escolha duas pessoas diferentes do grupo.")
+    santa_db.replace_exclusions(group["id"], body.pairs)
+    return organizer_group(group)
