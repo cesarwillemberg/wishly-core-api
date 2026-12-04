@@ -36,6 +36,8 @@ from app.account_routes import auth_payload, notify_password_changed, public_use
 from app.account_rules import clean_new_password
 from app.plan_routes import (
     require_list_slot,
+    require_member_slot,
+    require_share_slot,
     router as plan_router,
 )
 from app import santa_db
@@ -1512,10 +1514,11 @@ def _save_share(list_id: str, user_id: str, token: str | None, code: str | None)
 @app.post("/api/lists/{list_id}/share")
 def create_share(list_id: str, request: Request, user: User = Depends(current_user)) -> JsonObject:
     current = _access(list_id, user, "owner")
+    if current["share_token"] and current["short_code"]:
+        return _present_list(current, request)
+    require_share_slot(list_id, user)
     token = current["share_token"] or _new_share_token()
     code = current["short_code"] or _fresh_short_code(list_id)
-    if token == current["share_token"] and code == current["short_code"]:
-        return _present_list(current, request)
     updated = _save_share(list_id, user["id"], token, code)
     return _present_list(updated, request)
 
@@ -1523,6 +1526,7 @@ def create_share(list_id: str, request: Request, user: User = Depends(current_us
 @app.post("/api/lists/{list_id}/share/regenerate")
 def regenerate_share(list_id: str, request: Request, user: User = Depends(current_user)) -> JsonObject:
     _access(list_id, user, "owner")
+    require_share_slot(list_id, user)
     updated = _save_share(list_id, user["id"], _new_share_token(), _fresh_short_code(list_id))
     return _present_list(updated, request)
 
@@ -1556,12 +1560,14 @@ def create_invite(list_id: str, role: str, request: Request, user: User = Depend
     existing = current["invite_editor_code"] if invite_role == "editor" else current["invite_viewer_code"]
     if existing:
         return _present_list(current, request)
+    require_share_slot(list_id, user)
     return _save_invite(list_id, user["id"], invite_role, _fresh_invite_code(), request)
 
 
 @app.post("/api/lists/{list_id}/invites/{role}/regenerate")
 def regenerate_invite(list_id: str, role: str, request: Request, user: User = Depends(current_user)) -> JsonObject:
     _access(list_id, user, "owner")
+    require_share_slot(list_id, user)
     return _save_invite(list_id, user["id"], _clean_invite_role(role), _fresh_invite_code(), request)
 
 
@@ -1612,6 +1618,7 @@ def accept_invite(code: str, request: Request, user: User = Depends(current_user
     found = db.get_invite(code)
     if found is not None:
         if found["user_id"] != user["id"]:
+            require_member_slot(found["id"], user)
             db.add_member(found["id"], user["id"], found["invite_role"])
         updated = db.get_list_for_member(found["id"], user["id"])
         if updated is None:
@@ -1626,6 +1633,8 @@ def accept_invite(code: str, request: Request, user: User = Depends(current_user
         raise HTTPException(404, "Esse convite não está mais disponível.")
     if _clean_email(user["email"]) != _clean_email(email_invite["email"]):
         raise HTTPException(403, "Este convite foi enviado para outro e-mail.")
+    if email_invite["status"] != "accepted":
+        require_member_slot(email_invite["list_id"], user)
     if not db.accept_email_invite(email_invite["id"], user["id"]):
         raise HTTPException(404, "Esse convite não está mais disponível.")
     updated = db.get_list_for_member(email_invite["list_id"], user["id"])
@@ -1650,6 +1659,8 @@ def invite_member(list_id: str, body: MemberBody, user: User = Depends(current_u
         raise HTTPException(404, "Não há conta com esse e-mail. Envie o link de convite.")
     if account["id"] == user["id"]:
         raise HTTPException(400, "Você já é o dono desta lista.")
+    require_share_slot(list_id, user)
+    require_member_slot(list_id, account, added_by_owner=True)
     db.add_member(list_id, account["id"], role)
     db.cancel_pending_email_invite(list_id, _clean_email(email))
     return {"members": db.list_members(list_id)}
@@ -1666,9 +1677,11 @@ def invite_member_by_email(
     role = _clean_invite_role(body.role)
     email = _clean_email(body.email)
     account = db.get_user_by_email(_clean_email(email))
+    if account is not None and account["id"] == user["id"]:
+        raise HTTPException(400, "Você já é o dono desta lista.")
+    require_share_slot(list_id, user)
     if account is not None:
-        if account["id"] == user["id"]:
-            raise HTTPException(400, "Você já é o dono desta lista.")
+        require_member_slot(list_id, account, added_by_owner=True)
         db.add_member(list_id, account["id"], role)
         db.cancel_pending_email_invite(list_id, _clean_email(email))
         return {"kind": "member", "members": db.list_members(list_id)}
