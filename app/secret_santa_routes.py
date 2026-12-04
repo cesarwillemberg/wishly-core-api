@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
+import os
 import secrets
 from typing import Any, Literal
 
@@ -32,6 +34,7 @@ from app.santa_draw import MIN_PEOPLE, DrawError
 
 JsonObject = dict[str, Any]
 router = APIRouter()
+logger = logging.getLogger("wishly.santa")
 
 _GROUP_NOT_FOUND = "Grupo não encontrado."
 
@@ -803,3 +806,19 @@ def remove_email(slug: str, x_participant_token: str | None = Header(default=Non
     updated = santa_db.get_participant(group["id"], person["id"])
     assert updated is not None
     return me_payload(group, updated)
+
+
+# --- Retention ---
+
+
+@router.post("/api/cron/santa-cleanup", include_in_schema=False)
+def santa_cleanup(x_cron_secret: str | None = Header(default=None)) -> JsonObject:
+    """Daily, from GitHub Actions. Same secret as the price check; 404 while it is not configured."""
+    secret = (os.environ.get("WISHLY_CRON_SECRET") or "").strip()
+    if not secret:
+        raise HTTPException(404, "Não encontrado.")
+    if not x_cron_secret or not hmac.compare_digest(x_cron_secret, secret):
+        raise HTTPException(401, "Segredo inválido.")
+    deleted = santa_db.delete_expired_groups(db.utc_now())
+    logger.info("santa cleanup deleted=%s", deleted)
+    return {"deleted": deleted}

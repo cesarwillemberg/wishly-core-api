@@ -913,3 +913,38 @@ def test_email_text_helpers():
     assert budget_line(group(5000)) == "a partir de R$ 50,00"
     assert budget_line(group()) is None
     assert delete_notice(group()).endswith("em 2 de abril de 2027 (120 dias depois da criação).")
+
+
+# --- Cleanup ---
+
+
+def test_cleanup_deletes_only_expired_groups(client, monkeypatch):
+    headers, _ = _auth(client)
+    old = _create(client, headers, name="Antigo", exclusions=[[0, 1]])
+    keep = _create(client, headers, name="Atual")
+    token = _claim(client, old, "Ana")
+    client.post(
+        f"/api/secret-santa/{old['slug']}/me/wishes", json={"title": "Livro"}, headers={"X-Participant-Token": token}
+    )
+    _draw(client, headers, old)
+    past = _iso(datetime.now(timezone.utc) - timedelta(days=1))
+    _db_execute("UPDATE santa_groups SET delete_after = ? WHERE id = ?", (past, old["id"]))
+
+    url = "/api/cron/santa-cleanup"
+    monkeypatch.delenv("WISHLY_CRON_SECRET", raising=False)
+    assert client.post(url, headers={"X-Cron-Secret": "x"}).status_code == 404
+    monkeypatch.setenv("WISHLY_CRON_SECRET", "segredo-do-cron")
+    assert client.post(url, headers={"X-Cron-Secret": "errado"}).status_code == 401
+    assert client.post(url).status_code == 401
+    done = client.post(url, headers={"X-Cron-Secret": "segredo-do-cron"})
+    assert done.status_code == 200 and done.json() == {"deleted": 1}
+
+    from app import db
+
+    with db.connect() as conn:
+        assert [row["id"] for row in conn.execute("SELECT id FROM santa_groups").fetchall()] == [keep["id"]]
+        for table in ("santa_exclusions", "santa_assignments", "santa_wishes"):
+            assert conn.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"] == 0, table
+        people = conn.execute("SELECT COUNT(*) AS n FROM santa_participants WHERE group_id = ?", (old["id"],))
+        assert people.fetchone()["n"] == 0
+    assert client.post(url, headers={"X-Cron-Secret": "segredo-do-cron"}).json() == {"deleted": 0}
