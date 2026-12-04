@@ -576,3 +576,97 @@ def test_only_the_digest_of_the_token_is_stored(client):
     with db.connect() as conn:
         row = conn.execute("SELECT token_hash FROM santa_participants WHERE name = 'Ana'").fetchone()
     assert row["token_hash"] == hashlib.sha256(token.encode()).hexdigest()
+
+
+# --- Wishes ---
+
+
+def _wish_url(group):
+    return f"/api/secret-santa/{group['slug']}/me/wishes"
+
+
+def test_wishes_crud_and_the_drawer_sees_them(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers, participants=["Ana", "Bia", "Caio"])
+    tokens = {name: _claim(client, group, name) for name in ("Ana", "Bia", "Caio")}
+    ana = {"X-Participant-Token": tokens["Ana"]}
+    url = _wish_url(group)
+    first = client.post(
+        url, json={"title": "Livro", "url": "https://loja.example/livro", "price_cents": 4990}, headers=ana
+    )
+    assert first.status_code == 201
+    client.post(url, json={"title": "Caneca"}, headers=ana)
+    listed = client.post(url, json={"title": "Meia", "price_cents": 1500}, headers=ana).json()["wishes"]
+    assert [w["title"] for w in listed] == ["Livro", "Caneca", "Meia"]
+
+    caneca = listed[1]["id"]
+    edited = client.patch(f"{url}/{caneca}", json={"url": "http://loja.example/caneca"}, headers=ana).json()
+    assert edited["wishes"][1] == {
+        "id": caneca,
+        "title": "Caneca",
+        "url": "http://loja.example/caneca",
+        "price_cents": None,
+    }
+    removed = client.delete(f"{url}/{listed[2]['id']}", headers=ana).json()
+    assert [w["title"] for w in removed["wishes"]] == ["Livro", "Caneca"]
+
+    organizer = client.get(f"/api/secret-santa/groups/{group['id']}", headers=headers).json()
+    assert {p["name"]: p["has_wishlist"] for p in organizer["participants"]} == {
+        "Ana": True,
+        "Bia": False,
+        "Caio": False,
+    }
+
+    # Nobody sees Ana's wishes before the draw; after it, only who drew her.
+    for name in ("Bia", "Caio"):
+        assert _me(client, group["slug"], tokens[name]).json()["receiver"] is None
+    _draw(client, headers, group)
+    drawer = next(
+        name for name in ("Bia", "Caio") if _me(client, group["slug"], tokens[name]).json()["receiver"]["name"] == "Ana"
+    )
+    receiver = _me(client, group["slug"], tokens[drawer]).json()["receiver"]
+    assert [w["title"] for w in receiver["wishes"]] == ["Livro", "Caneca"]
+    assert _me(client, group["slug"], tokens["Ana"]).json()["me"]["wishes"][0]["title"] == "Livro"
+
+
+def test_wish_validation(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    ana = {"X-Participant-Token": _claim(client, group, "Ana")}
+    url = _wish_url(group)
+    for body in (
+        {"title": ""},
+        {"title": "x" * 81},
+        {"title": "Livro", "url": "javascript:alert(1)"},
+        {"title": "Livro", "url": "ftp://loja.example"},
+        {"title": "Livro", "url": "https://"},
+        {"title": "Livro", "url": "https://loja.example/" + "a" * 2000},
+        {"title": "Livro", "price_cents": -1},
+        {"title": "Livro", "price_cents": 10_000_001},
+    ):
+        assert client.post(url, json=body, headers=ana).status_code == 400, body
+    for index in range(30):
+        assert client.post(url, json={"title": f"Item {index}"}, headers=ana).status_code == 201
+    full = client.post(url, json={"title": "Mais um"}, headers=ana)
+    assert full.status_code == 409
+    assert full.json()["detail"] == "Você chegou ao limite de 30 itens."
+
+
+def test_wishes_belong_to_their_owner(client):
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    ana = {"X-Participant-Token": _claim(client, group, "Ana")}
+    bia = {"X-Participant-Token": _claim(client, group, "Bia")}
+    url = _wish_url(group)
+    wish = client.post(url, json={"title": "Livro"}, headers=ana).json()["wishes"][0]["id"]
+    assert client.patch(f"{url}/{wish}", json={"title": "Roubado"}, headers=bia).status_code == 404
+    assert client.delete(f"{url}/{wish}", headers=bia).status_code == 404
+    assert client.get(url).status_code == 403
+
+    # Removing the person removes their wishes.
+    client.post(f"/api/secret-santa/groups/{group['id']}/participants/{_ids(group)['Ana']}/release", headers=headers)
+    client.delete(f"/api/secret-santa/groups/{group['id']}/participants/{_ids(group)['Ana']}", headers=headers)
+    from app import db
+
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) AS n FROM santa_wishes").fetchone()["n"] == 0
