@@ -232,6 +232,14 @@ def password_changed_email(*, name: str | None, web: str, when: str) -> AccountE
     )
 
 
+# Building blocks for other e-mails that share this layout (the secret Santa ones in `santa_mail.py`).
+render_email = _render
+paragraph = _paragraph
+button = _button
+small = _small
+greeting = _greeting
+
+
 # --- Delivery ---
 
 
