@@ -163,6 +163,9 @@ def test_secret_santa_models_are_in_openapi():
     assert "participants" in group and "delete_after" in group
     person = schema["components"]["schemas"]["OrganizerParticipant"]["properties"]
     assert set(person) == {"id", "name", "claimed", "viewed", "has_wishlist"}
+    # Two models with one name get module-prefixed names, which would rename an existing schema.
+    assert not [name for name in schema["components"]["schemas"] if name.startswith("app__")]
+    assert "/api/secret-santa/{slug}/items/{item_id}/image" not in paths
 
 
 def test_migration_016_upgrades_and_downgrades(tmp_path, monkeypatch):
