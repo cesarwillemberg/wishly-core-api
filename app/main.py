@@ -34,6 +34,7 @@ from app import db
 from app import pii
 from app.account_routes import auth_payload, notify_password_changed, public_user, router as account_router
 from app.account_rules import clean_new_password
+from app.affiliate import buy_url
 from app.billing_routes import router as billing_router
 from app.plan_routes import (
     require_list_slot,
@@ -422,21 +423,25 @@ def _present_items(
         bought = _profile_of(profiles, item["purchased_by"])
         reserved = _profile_of(profiles, item["reserved_by"])
         presented.append(
-            _present_item(
-                item,
-                owner=member,
-                mine=mine,
-                added_by_label=added.get("label"),
-                purchased_by_label=bought.get("label") if item["purchased"] else None,
-                reveal_reservations=reveal_reservations,
-                added_by_id=item["added_by"] if member else None,
-                added_by_has_avatar=bool(added.get("has_avatar")) if member else False,
-                added_by_avatar_at=added.get("avatar_at") if member else None,
-                reserved_by_id=item["reserved_by"] if member and reveal_reservations else None,
-                reserved_by_has_avatar=bool(reserved.get("has_avatar")),
-                reserved_by_avatar_at=reserved.get("avatar_at"),
-                resolved_reserved_label=reserved.get("label") if item["reserved_by"] else None,
-            )
+            {
+                **_present_item(
+                    item,
+                    owner=member,
+                    mine=mine,
+                    added_by_label=added.get("label"),
+                    purchased_by_label=bought.get("label") if item["purchased"] else None,
+                    reveal_reservations=reveal_reservations,
+                    added_by_id=item["added_by"] if member else None,
+                    added_by_has_avatar=bool(added.get("has_avatar")) if member else False,
+                    added_by_avatar_at=added.get("avatar_at") if member else None,
+                    reserved_by_id=item["reserved_by"] if member and reveal_reservations else None,
+                    reserved_by_has_avatar=bool(reserved.get("has_avatar")),
+                    reserved_by_avatar_at=reserved.get("avatar_at"),
+                    resolved_reserved_label=reserved.get("label") if item["reserved_by"] else None,
+                ),
+                # The link a click opens, with the store's affiliate code; the saved `url` is unchanged.
+                "buy_url": buy_url(item["url"]),
+            }
         )
     return presented
 

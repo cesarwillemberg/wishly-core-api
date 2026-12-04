@@ -29,6 +29,7 @@ from app.santa_links import santa_image_path
 from app.santa_mail import drawn_email, personal_link_email
 from app.auth import current_user, optional_account
 from app.limit import limit_santa_create, limit_santa_email, limit_santa_join
+from app.affiliate import buy_url
 from app.plan_routes import require_santa_people, require_santa_slot, santa_capacity
 from app.rows import SantaGroup, SantaParticipant, SantaWish, User
 from app.santa_draw import MIN_PEOPLE, DrawError
@@ -181,6 +182,8 @@ class Wish(BaseModel):
     title: str
     url: str | None
     price_cents: int | None
+    # The link a click opens, with the store's affiliate code (`app/affiliate.py`).
+    buy_url: str | None = None
 
 
 class LinkedItem(BaseModel):
@@ -190,6 +193,7 @@ class LinkedItem(BaseModel):
     price: float | None
     currency: str | None
     image: str | None
+    buy_url: str | None = None
 
 
 class LinkedList(BaseModel):
@@ -625,7 +629,13 @@ def public_view(group: SantaGroup) -> JsonObject:
 
 def wishes_of(person: SantaParticipant) -> list[JsonObject]:
     return [
-        {"id": wish["id"], "title": wish["title"], "url": wish["url"], "price_cents": wish["price_cents"]}
+        {
+            "id": wish["id"],
+            "title": wish["title"],
+            "url": wish["url"],
+            "price_cents": wish["price_cents"],
+            "buy_url": buy_url(wish["url"]),
+        }
         for wish in santa_db.wishes(person["id"])
     ]
 
@@ -645,6 +655,7 @@ def linked_list_of(group: SantaGroup, person: SantaParticipant) -> JsonObject | 
                 "name": item["name"],
                 # Old items without a link carry a placeholder URL; the web only links http(s).
                 "url": item["url"] or None,
+                "buy_url": buy_url(item["url"]),
                 "price": item["price"],
                 "currency": item["currency"],
                 "image": santa_image_path(group["slug"], item["id"], item["image_url"]),
