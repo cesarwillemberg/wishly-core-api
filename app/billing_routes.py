@@ -9,15 +9,15 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
-from typing import Any
+from datetime import datetime, timedelta, timezone
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 
-from app import billing, billing_db, db, plans
+from app import billing, billing_db, db, plan_db, plans, santa_db
 from app.account_routes import web_base
 from app.auth import current_user
 from app.limit import limit_billing
@@ -48,6 +48,8 @@ class OffersResponse(BaseModel):
 class CheckoutBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
     kind: str | None = None
+    # For a pass: the list or the secret Santa group it frees.
+    target_id: str | None = None
 
 
 class BillingRedirect(BaseModel):
@@ -96,7 +98,7 @@ def offers(_user: User = Depends(current_user)) -> JsonObject:
     if not billing.configured():
         return {"available": False, "offers": []}
     found: list[JsonObject] = []
-    for kind in billing.PLUS_KINDS:
+    for kind in (*billing.PLUS_KINDS, *billing.PASS_KINDS):
         price = billing.price_id(kind)
         if price is None:
             continue
@@ -117,30 +119,60 @@ def offers(_user: User = Depends(current_user)) -> JsonObject:
                 "interval": interval if isinstance(interval, str) else None,
             }
         )
-    return {"available": bool(found), "offers": found}
+    # Something is for sale only once Plus is: a pass alone is not the plans page's offer.
+    available = any(offer["kind"] in billing.PLUS_KINDS for offer in found)
+    return {"available": available, "offers": found}
+
+
+def _pass_target(kind: Literal["list", "santa"], target_id: str, user: User) -> str:
+    """The list or group the pass is for: it must be the account's own and still there."""
+    if kind == "list":
+        if db.get_owned_list(target_id, user["id"]) is None:
+            raise HTTPException(404, "Lista não encontrada.")
+    elif santa_db.group_for_owner(target_id, user["id"]) is None:
+        raise HTTPException(404, "Grupo não encontrado.")
+    if plan_db.has_pass(kind, target_id):
+        raise HTTPException(409, "Este evento já está liberado.")
+    return target_id
 
 
 @router.post("/api/billing/checkout", response_model=BillingRedirect)
 def checkout(body: CheckoutBody, user: User = Depends(current_user), _: None = Depends(limit_billing)) -> JsonObject:
     require_configured()
-    kind = billing.PLUS_KINDS.get((body.kind or "").strip())
-    if kind is None:
+    requested = (body.kind or "").strip()
+    kind = billing.PLUS_KINDS.get(requested)
+    pass_kind = billing.PASS_KINDS.get(requested)
+    if kind is None and pass_kind is None:
         raise HTTPException(400, "Escolha o plano mensal ou o anual.")
     if has_live_subscription(user):
         raise HTTPException(409, ALREADY_PLUS)
-    price, data = _price(kind)
+    target = _pass_target(pass_kind, (body.target_id or "").strip(), user) if pass_kind else None
+    price, data = _price(requested)
     customer = customer_for(user)
     web = web_base()
+    success_url = f"{web}/plano/obrigado?session_id={{CHECKOUT_SESSION_ID}}"
     try:
-        session = billing.create_subscription_checkout(
-            customer=customer,
-            kind=kind,
-            price=price,
-            amount_cents=int(data["unit_amount"]),
-            user_id=user["id"],
-            success_url=f"{web}/plano/obrigado?session_id={{CHECKOUT_SESSION_ID}}",
-            cancel_url=f"{web}/plano",
-        )
+        if pass_kind is not None and target is not None:
+            back = f"/list/{target}" if pass_kind == "list" else f"/amigo-secreto/{target}"
+            session = billing.create_payment_checkout(
+                customer=customer,
+                kind=requested,
+                price=price,
+                user_id=user["id"],
+                target_id=target,
+                success_url=success_url,
+                cancel_url=f"{web}{back}",
+            )
+        else:
+            session = billing.create_subscription_checkout(
+                customer=customer,
+                kind=requested,
+                price=price,
+                amount_cents=int(data["unit_amount"]),
+                user_id=user["id"],
+                success_url=success_url,
+                cancel_url=f"{web}/plano",
+            )
     except billing.StripeError as exc:
         raise HTTPException(502, STRIPE_DOWN) from exc
     url = session.get("url")
@@ -224,7 +256,8 @@ def apply_event(event: dict[str, Any]) -> None:
     source = data.get("object") if isinstance(data, dict) else None
     if not isinstance(source, dict):
         return
-    if kind == "checkout.session.completed":
+    if kind in {"checkout.session.completed", "checkout.session.async_payment_succeeded"}:
+        # A Pix pass completes the session first and pays later, in the second event.
         apply_checkout(source)
     elif kind in SUBSCRIPTION_EVENTS:
         subscription = _id(source.get("id"))
@@ -248,7 +281,45 @@ def apply_checkout(session: dict[str, Any]) -> User | None:
     subscription = _id(session.get("subscription"))
     if session.get("mode") == "subscription" and subscription:
         return sync_subscription(subscription)
+    if session.get("mode") == "payment":
+        grant_pass(session)
     return None
+
+
+PASS_DAYS = 365
+
+
+def _metadata(session: dict[str, Any]) -> dict[str, Any]:
+    metadata = session.get("metadata")
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def grant_pass(session: dict[str, Any]) -> bool:
+    """Records the pass of a paid one-off Checkout session. True once it is recorded (now or before)."""
+    if session.get("payment_status") != "paid":
+        return False
+    metadata = _metadata(session)
+    pass_kind = billing.PASS_KINDS.get(str(metadata.get("kind") or ""))
+    target = metadata.get("target_id")
+    user_id = session.get("client_reference_id") or _metadata_user(session)
+    session_id = session.get("id")
+    if (
+        pass_kind is None
+        or not isinstance(target, str)
+        or not isinstance(user_id, str)
+        or not isinstance(session_id, str)
+    ):
+        logger.warning("stripe payment session without pass metadata")
+        return False
+    if pass_kind == "list":
+        expires = (datetime.now(timezone.utc) + timedelta(days=PASS_DAYS)).isoformat()
+    else:
+        group = santa_db.group_for_owner(target, user_id)
+        # A group deleted before the payment settled keeps the record, already over.
+        expires = group["delete_after"] if group else db.utc_now()
+    if plan_db.add_pass(user_id, pass_kind, target, session_id, expires):
+        logger.info("event pass granted kind=%s", pass_kind)
+    return True
 
 
 @router.post("/api/billing/webhook", include_in_schema=False)
@@ -292,6 +363,9 @@ class SyncResponse(BaseModel):
     # True while the payment has not confirmed yet (a Pix can take a moment).
     pending: bool
     plan: PlanResponse
+    # What was bought: `plus`, `pass_list` or `pass_santa`, and for a pass the list or group.
+    purchase: str = "plus"
+    target_id: str | None = None
 
 
 @router.post("/api/billing/sync", response_model=SyncResponse)
@@ -315,6 +389,15 @@ def sync(body: SyncBody, user: User = Depends(current_user), _: None = Depends(l
     except billing.StripeError as exc:
         raise HTTPException(502, STRIPE_DOWN) from exc
     stored = db.get_user(user["id"]) or user
+    if session.get("mode") == "payment":
+        metadata = _metadata(session)
+        target = metadata.get("target_id")
+        return {
+            "pending": session.get("payment_status") != "paid",
+            "plan": plan_payload(stored),
+            "purchase": str(metadata.get("kind") or "pass_list"),
+            "target_id": target if isinstance(target, str) else None,
+        }
     return {"pending": not plans.is_plus(stored), "plan": plan_payload(stored)}
 
 

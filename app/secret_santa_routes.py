@@ -451,7 +451,7 @@ def add_participant(group_id: str, body: ParticipantBody, user: User = Depends(c
     group = owned_group(group_id, user)
     require_draft(group)
     name = rules.clean_participant_name(body.name)
-    require_santa_people(group["owner_id"], santa_db.participant_count(group["id"]) + 1)
+    require_santa_people(group["owner_id"], santa_db.participant_count(group["id"]) + 1, group["id"])
     if santa_db.name_taken(group["id"], name):
         raise HTTPException(409, f"Já tem alguém com o nome {name}.")
     santa_db.add_participant(group["id"], name)
@@ -601,7 +601,7 @@ def participant_for(group: SantaGroup, token: str | None, account: User | None =
 
 def can_self_join(group: SantaGroup, count: int) -> bool:
     open_draft = group["allow_self_join"] and group["status"] == "draft"
-    return open_draft and count < santa_capacity(group["owner_id"])
+    return open_draft and count < santa_capacity(group["owner_id"], group["id"])
 
 
 def public_view(group: SantaGroup) -> JsonObject:
@@ -705,7 +705,7 @@ def join_group(slug: str, body: JoinBody, _: None = Depends(limit_santa_join)) -
     if group["status"] != "draft" or not group["allow_self_join"]:
         raise HTTPException(409, "O sorteio já saiu. Peça para o organizador incluir você.")
     # The organizer's plan sets the size; whoever joins by the link only learns that it is full.
-    if santa_db.participant_count(group["id"]) >= santa_capacity(group["owner_id"]):
+    if santa_db.participant_count(group["id"]) >= santa_capacity(group["owner_id"], group["id"]):
         raise HTTPException(409, "O grupo está cheio. Avise o organizador.")
     if santa_db.name_taken(group["id"], name):
         raise HTTPException(409, "Já tem alguém com esse nome. Toque nele na lista.")

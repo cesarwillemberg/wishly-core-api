@@ -30,9 +30,13 @@ SIGNATURE_TOLERANCE = 300
 
 PlusKind = Literal["plus_monthly", "plus_yearly"]
 PLUS_KINDS: dict[str, PlusKind] = {"plus_monthly": "plus_monthly", "plus_yearly": "plus_yearly"}
+# One-off passes, and what each one frees.
+PASS_KINDS: dict[str, Literal["list", "santa"]] = {"pass_list": "list", "pass_santa": "santa"}
 _PRICE_ENV: dict[str, str] = {
     "plus_monthly": "STRIPE_PRICE_PLUS_MONTHLY",
     "plus_yearly": "STRIPE_PRICE_PLUS_YEARLY",
+    "pass_list": "STRIPE_PRICE_PASS_LIST",
+    "pass_santa": "STRIPE_PRICE_PASS_SANTA",
 }
 _PIX_SCHEDULE: dict[str, str] = {"plus_monthly": "monthly", "plus_yearly": "yearly"}
 
@@ -216,6 +220,36 @@ def create_subscription_checkout(
             },
             "metadata": {"user_id": user_id, "kind": kind},
             "subscription_data": {"metadata": {"user_id": user_id, "kind": kind}},
+            "locale": "pt-BR",
+            "success_url": success_url,
+            "cancel_url": cancel_url,
+        },
+    )
+
+
+def create_payment_checkout(
+    *,
+    customer: str,
+    kind: str,
+    price: str,
+    user_id: str,
+    target_id: str,
+    success_url: str,
+    cancel_url: str,
+) -> JsonObject:
+    """A hosted Checkout page for one event pass, paid once by card or Pix."""
+    metadata = {"user_id": user_id, "kind": kind, "target_id": target_id}
+    return request(
+        "POST",
+        "/checkout/sessions",
+        {
+            "mode": "payment",
+            "customer": customer,
+            "client_reference_id": user_id,
+            "line_items": [{"price": price, "quantity": 1}],
+            "payment_method_types": ["card", "pix"],
+            "metadata": metadata,
+            "payment_intent_data": {"metadata": metadata},
             "locale": "pt-BR",
             "success_url": success_url,
             "cancel_url": cancel_url,

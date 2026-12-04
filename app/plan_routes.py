@@ -37,6 +37,12 @@ class PlanUsage(BaseModel):
     santa_groups: int
 
 
+class PlanPass(BaseModel):
+    kind: Literal["list", "santa"]
+    target_id: str
+    expires_at: str
+
+
 class PlanResponse(BaseModel):
     plan: Literal["free", "plus"]
     # False until WISHLY_PLANS_START is reached: nothing is limited yet.
@@ -51,6 +57,8 @@ class PlanResponse(BaseModel):
     # that stay editable (the chosen ones, or the oldest).
     restricted: bool = False
     editable_lists: list[str] = []
+    # Live event passes: a list or a secret Santa group taken out of the limits until `expires_at`.
+    passes: list[PlanPass] = []
 
 
 def limit_reached(kind: plans.LimitKind, message: str | None = None) -> HTTPException:
@@ -77,6 +85,7 @@ def plan_payload(user: User) -> JsonObject:
         "usage": plan_db.usage(user["id"]),
         "restricted": restricted,
         "editable_lists": kept_own_lists(user) if restricted else [],
+        "passes": plan_db.passes_for(user["id"]),
     }
 
 
@@ -95,7 +104,7 @@ INVITEE_FULL = (
 def require_share_slot(list_id: str, user: User) -> None:
     """Before anything that shares an own list. A list already shared does not count against itself."""
     limit = plans.limits_for(user).shared_lists
-    if limit is None or plan_db.is_shared(list_id):
+    if limit is None or plan_db.is_shared(list_id) or plan_db.has_pass("list", list_id):
         return
     if len(plan_db.shared_list_ids(user["id"])) >= limit:
         raise limit_reached("shared_lists")
@@ -123,17 +132,19 @@ def require_santa_slot(user: User) -> None:
         raise limit_reached("santa_groups")
 
 
-def santa_capacity(owner_id: str) -> int:
-    """How many people a group can hold. The organizer's plan decides, for everyone who joins."""
+def santa_capacity(owner_id: str, group_id: str | None = None) -> int:
+    """How many people a group can hold. The organizer's plan (or the group's pass) decides, for everyone."""
+    if group_id is not None and plan_db.has_pass("santa", group_id):
+        return MAX_PARTICIPANTS
     owner = db.get_user(owner_id)
     if owner is None:
         return MAX_PARTICIPANTS
     return plans.limits_for(owner).santa_people
 
 
-def require_santa_people(owner_id: str, count: int) -> None:
+def require_santa_people(owner_id: str, count: int, group_id: str | None = None) -> None:
     """For the organizer: a group of `count` people must fit. Past the plan's size it is a 402."""
-    capacity = santa_capacity(owner_id)
+    capacity = santa_capacity(owner_id, group_id)
     if count <= capacity:
         return
     if capacity < MAX_PARTICIPANTS:
@@ -168,10 +179,12 @@ def writable_lists(user: User, lists: Sequence[Mapping[str, Any]]) -> set[str]:
         return owners[owner_id]
 
     member_kept = set(kept_memberships(user)) if plans.restricted(user) else None
+    # A list with an event pass stays editable for its owner whatever the plan.
+    passed = plan_db.passed_targets("list", [entry["id"] for entry in lists])
     allowed: set[str] = set()
     for entry in lists:
         kept = owner_kept(entry["user_id"])
-        if kept is not None and entry["id"] not in kept:
+        if kept is not None and entry["id"] not in kept and entry["id"] not in passed:
             continue
         if entry["role"] != "owner" and member_kept is not None and entry["id"] not in member_kept:
             continue
