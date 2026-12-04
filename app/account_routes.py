@@ -21,7 +21,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
 from app import account_rules as rules
-from app import db, pii
+from app import db, pii, plans
 from app.account_codes import (
     CODE_MAX_ATTEMPTS,
     RESEND_SECONDS,
@@ -106,6 +106,7 @@ class PublicUser(BaseModel):
     email_verified: bool
     profile_complete: bool
     pending_email: str | None
+    plan: Literal["free", "plus"] = "free"
 
 
 class AuthResponse(BaseModel):
@@ -266,6 +267,7 @@ def public_user(user: User) -> JsonObject:
         "email_verified": user["email_verified"],
         "profile_complete": user["profile_complete"],
         "pending_email": db.pending_email_change(user["id"]) if user["email_verified"] else None,
+        "plan": plans.plan_of(user),
     }
 
 

@@ -8,6 +8,7 @@ the list after a restart.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sqlite3
@@ -388,6 +389,19 @@ def _count(row: Any) -> int:
         return int(row[0])
 
 
+def _id_list(raw: Any) -> list[str]:
+    """A JSON list of ids stored as text. Anything else reads as an empty list."""
+    if not isinstance(raw, str) or not raw:
+        return []
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(value, list):
+        return []
+    return [entry for entry in value if isinstance(entry, str)]
+
+
 def row_to_user(row: Row) -> User:
     keys = row.keys()
     alerts = row["email_price_alerts"] if "email_price_alerts" in keys else 1
@@ -421,6 +435,12 @@ def row_to_user(row: Row) -> User:
         "email_verified_at": verified_at,
         "terms_version": row["terms_version"] if "terms_version" in keys else None,
         "privacy_version": row["privacy_version"] if "privacy_version" in keys else None,
+        "stripe_customer_id": row["stripe_customer_id"] if "stripe_customer_id" in keys else None,
+        "stripe_subscription_id": row["stripe_subscription_id"] if "stripe_subscription_id" in keys else None,
+        "plus_status": row["plus_status"] if "plus_status" in keys else None,
+        "plus_until": row["plus_until"] if "plus_until" in keys else None,
+        "plus_ended_at": row["plus_ended_at"] if "plus_ended_at" in keys else None,
+        "editable_lists": _id_list(row["editable_lists"] if "editable_lists" in keys else None),
         "email_verified": bool(verified_at),
         "profile_complete": complete,
     }
@@ -431,6 +451,8 @@ SELECT users.id, users.email, users.password_hash, users.created_at,
        users.display_name, users.token_version, users.email_price_alerts,
        users.full_name, users.birth_date, users.gender, users.cpf_cipher,
        users.email_verified_at, users.terms_version, users.privacy_version,
+       users.stripe_customer_id, users.stripe_subscription_id, users.plus_status, users.plus_until,
+       users.plus_ended_at, users.editable_lists,
        avatars.updated_at AS avatar_at,
        addresses.country AS address_country
 FROM users
