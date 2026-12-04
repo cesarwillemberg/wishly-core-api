@@ -229,7 +229,7 @@ class WishListResponse(BaseModel):
     wishes: list[Wish]
 
 
-class EmailBody(BaseModel):
+class SantaEmailBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     email: str | None = None
@@ -767,7 +767,7 @@ def unlink_list(slug: str, x_participant_token: str | None = Header(default=None
 @router.put("/api/secret-santa/{slug}/me/email", response_model=MeResponse)
 def save_email(
     slug: str,
-    body: EmailBody,
+    body: SantaEmailBody,
     background: BackgroundTasks,
     x_participant_token: str | None = Header(default=None),
     _: None = Depends(limit_santa_email),

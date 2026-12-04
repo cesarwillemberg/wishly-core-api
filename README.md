@@ -94,6 +94,34 @@ Sign-up is POST /api/auth/register with the full body (name, birth date, gender,
 - E-mail change: `POST /api/me/email` sends a code to the new address and changes nothing; `POST /api/me/email/confirm` swaps it and warns the old address.
 - Accounts created before migration 015 count as confirmed (`email_verified_at` takes `created_at`) and keep signing in. `profile_complete` is false for them until they fill in the data.
 - A new sign-up replaces an unconfirmed account that holds the same e-mail or CPF (when it owns no items), so nobody can keep an address or a CPF away from its owner by registering it first.
+
+## Secret Santa (amigo secreto)
+
+A Wishly account organizes a group; the people in it have no account. Code: `app/secret_santa_routes.py` (routes and models, published in OpenAPI), `app/santa_db.py`, `app/santa_rules.py` (limits, dates, slug), `app/santa_draw.py` (the draw), `app/santa_mail.py`, `app/santa_links.py`, migration `016_secret_santa`. Tests: `tests/test_santa_draw.py`, `tests/test_secret_santa.py`.
+
+Organizer (`Authorization`; another account's group, or an expired one, is `404 "Grupo não encontrado."`):
+
+- `GET/POST /api/secret-santa/groups`, `GET/PATCH/DELETE /api/secret-santa/groups/{id}`. Create takes `name`, optional `event_at` (ISO with a time zone, from yesterday up to a year ahead, stored in UTC), `budget_min_cents`/`budget_max_cents`, `allow_self_join` (default on), `avoid_reciprocal` (default on with 4 people or more), `participants` (names) and `exclusions` (`[giver, receiver]` positions in `participants`).
+- `POST …/participants`, `PATCH/DELETE …/participants/{pid}`, `POST …/participants/{pid}/release` (frees the name: token, e-mail, linked list and viewed state go; wishes stay), `PUT …/exclusions` (`{"pairs": [[giver_id, receiver_id]]}`, directional).
+- `POST …/draw` with `{expected_version, redo}`: draws once for the `draw_version` the organizer saw (row lock on Postgres plus a version check in the UPDATE); a second click is `409`. An impossible draw is `400` naming the blocked person. `relaxed: true` means "no direct swap" could not hold. `POST …/reopen` goes back to `draft` and deletes the pairs.
+- People and exclusions change only in `draft`; renaming a person, the group's name, date and budget change any time.
+- No organizer answer ever carries draw pairs, participant tokens or e-mail addresses.
+
+Participant (no session):
+
+- `GET /api/secret-santa/{slug}`: name, date, budget, status, `delete_after` and the names (with `claimed`).
+- `POST …/claim {participant_id}` and `POST …/join {name}` (only in `draft` with `allow_self_join`, 100 people at most) return `{token, participant_id}` once. The token is `token_urlsafe(24)`; only its SHA-256 digest is stored. Claiming is a compare-and-set on `claimed_at IS NULL`: the loser gets `409 "Alguém acabou de escolher esse nome."`.
+- With `X-Participant-Token`: `GET …/me` (own data, and after the draw `receiver` with their wishes and linked list), `POST …/me/viewed`, `GET/POST …/me/wishes`, `PATCH/DELETE …/me/wishes/{id}` (title up to 80, optional http(s) link never fetched, optional price, 30 items), `PUT/DELETE …/me/email` (`consent: true` required), `DELETE …/me/list`. A missing, wrong or released token is `403 "Seu nome foi liberado. Escolha de novo."`.
+- `PUT …/me/list {participant_token, list_id}` needs a Wishly session too, and only lists that account owns. The drawer sees the items still to buy, with no reservation data. Their photos open through `GET /api/secret-santa/{slug}/items/{id}/image?v=&sig=` (HMAC with its own key from `JWT_SECRET`, uniform 404, not in OpenAPI).
+
+E-mails (Resend, best effort, logs carry only the kind and the participant id): `santa-link` right after an address is saved, with `{PUBLIC_WEB_BASE}/g/{slug}#p={token}` (the token sits in the fragment, which never reaches a server); `santa-drawn` to everyone with an address after each draw, linking to the group without a token and never naming who anyone drew. Both state the deletion date.
+
+Retention: `delete_after` is the event date + 60 days, or the creation date + 120 days without one; a new event date recomputes it. Every read ignores an expired group.
+
+Rate limits per visitor IP: `WISHLY_SANTA_CREATE_RATE` (10/min, creating groups), `WISHLY_SANTA_JOIN_RATE` (60/min, claim and join), `WISHLY_SANTA_EMAIL_RATE` (5/min).
+
+The draw checks feasibility with a bipartite matching, then runs a randomized backtracking search (`secrets.SystemRandom`), and falls back to a randomized matching, so a feasible group always draws. It does not choose uniformly among every valid draw.
+
 ## Price-drop alerts
 
 Every successful price read is stored in `price_history`. When a price falls at least 1% below the last read (same currency), owners and editors get a bell notification: “{item} baixou de R$ 1.065,16 para R$ 499,90 (-53%).”
