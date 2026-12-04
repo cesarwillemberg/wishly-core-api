@@ -29,6 +29,7 @@ from app.santa_links import santa_image_path
 from app.santa_mail import drawn_email, personal_link_email
 from app.auth import current_user, optional_account
 from app.limit import limit_santa_create, limit_santa_email, limit_santa_join
+from app.plan_routes import require_santa_people, require_santa_slot, santa_capacity
 from app.rows import SantaGroup, SantaParticipant, SantaWish, User
 from app.santa_draw import MIN_PEOPLE, DrawError
 
@@ -389,6 +390,8 @@ def create_group(
         pairs.append((giver, receiver))
     if body.organizer_index is not None and not 0 <= body.organizer_index < len(names):
         raise HTTPException(400, "Escolha você entre as pessoas do grupo.")
+    require_santa_slot(user)
+    require_santa_people(user["id"], len(names))
     avoid = body.avoid_reciprocal if body.avoid_reciprocal is not None else len(names) >= 4
     group = santa_db.create_group(
         user["id"],
@@ -448,8 +451,7 @@ def add_participant(group_id: str, body: ParticipantBody, user: User = Depends(c
     group = owned_group(group_id, user)
     require_draft(group)
     name = rules.clean_participant_name(body.name)
-    if santa_db.participant_count(group["id"]) >= rules.MAX_PARTICIPANTS:
-        raise HTTPException(409, f"O grupo já tem {rules.MAX_PARTICIPANTS} pessoas.")
+    require_santa_people(group["owner_id"], santa_db.participant_count(group["id"]) + 1)
     if santa_db.name_taken(group["id"], name):
         raise HTTPException(409, f"Já tem alguém com o nome {name}.")
     santa_db.add_participant(group["id"], name)
@@ -598,7 +600,8 @@ def participant_for(group: SantaGroup, token: str | None, account: User | None =
 
 
 def can_self_join(group: SantaGroup, count: int) -> bool:
-    return group["allow_self_join"] and group["status"] == "draft" and count < rules.MAX_PARTICIPANTS
+    open_draft = group["allow_self_join"] and group["status"] == "draft"
+    return open_draft and count < santa_capacity(group["owner_id"])
 
 
 def public_view(group: SantaGroup) -> JsonObject:
@@ -701,7 +704,8 @@ def join_group(slug: str, body: JoinBody, _: None = Depends(limit_santa_join)) -
     name = rules.clean_participant_name(body.name)
     if group["status"] != "draft" or not group["allow_self_join"]:
         raise HTTPException(409, "O sorteio já saiu. Peça para o organizador incluir você.")
-    if santa_db.participant_count(group["id"]) >= rules.MAX_PARTICIPANTS:
+    # The organizer's plan sets the size; whoever joins by the link only learns that it is full.
+    if santa_db.participant_count(group["id"]) >= santa_capacity(group["owner_id"]):
         raise HTTPException(409, "O grupo está cheio. Avise o organizador.")
     if santa_db.name_taken(group["id"], name):
         raise HTTPException(409, "Já tem alguém com esse nome. Toque nele na lista.")

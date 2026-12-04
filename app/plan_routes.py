@@ -11,9 +11,10 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from app import plan_db, plans
+from app import db, plan_db, plans
 from app.auth import current_user
 from app.rows import User
+from app.santa_rules import MAX_PARTICIPANTS
 
 JsonObject = dict[str, Any]
 
@@ -105,6 +106,31 @@ def require_member_slot(list_id: str, member: User, *, added_by_owner: bool = Fa
         if added_by_owner:
             raise HTTPException(409, INVITEE_FULL)
         raise limit_reached("memberships")
+
+
+def require_santa_slot(user: User) -> None:
+    """Before organizing a secret Santa: the free plan runs one live group at a time."""
+    limit = plans.limits_for(user).santa_groups
+    if not plans.within(limit, plan_db.active_santa_count(user["id"])):
+        raise limit_reached("santa_groups")
+
+
+def santa_capacity(owner_id: str) -> int:
+    """How many people a group can hold. The organizer's plan decides, for everyone who joins."""
+    owner = db.get_user(owner_id)
+    if owner is None:
+        return MAX_PARTICIPANTS
+    return plans.limits_for(owner).santa_people
+
+
+def require_santa_people(owner_id: str, count: int) -> None:
+    """For the organizer: a group of `count` people must fit. Past the plan's size it is a 402."""
+    capacity = santa_capacity(owner_id)
+    if count <= capacity:
+        return
+    if capacity < MAX_PARTICIPANTS:
+        raise limit_reached("santa_people")
+    raise HTTPException(409, f"O grupo já tem {MAX_PARTICIPANTS} pessoas.")
 
 
 @router.get("/api/me/plan", response_model=PlanResponse)

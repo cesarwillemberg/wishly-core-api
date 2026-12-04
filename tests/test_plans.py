@@ -404,3 +404,62 @@ def test_plus_and_no_plans_start_lift_the_sharing_limits(client, start, monkeypa
     two = _new_list(client, other).json()["id"]
     assert client.post(f"/api/lists/{one}/share", headers=other).status_code == 200
     assert client.post(f"/api/lists/{two}/share", headers=other).status_code == 200
+
+
+# --- Secret Santa ---
+
+
+def _group(client, headers, names, **extra):
+    body = {"name": "Natal", "participants": names, "exclusions": [], **extra}
+    return client.post("/api/secret-santa/groups", json=body, headers=headers)
+
+
+NAMES = [f"Pessoa {n}" for n in range(1, 9)]
+
+
+def test_free_organizers_run_one_live_group(client, start):
+    headers, _user_row = _auth(client)
+    first = _group(client, headers, NAMES[:3])
+    assert first.status_code == 201, first.text
+    refused = _group(client, headers, NAMES[:3])
+    assert refused.status_code == 402
+    assert refused.json()["detail"].startswith("No plano grátis você pode organizar 1 amigo secreto por vez.")
+    # Deleting the group, or its event passing, frees the slot.
+    assert client.delete(f"/api/secret-santa/groups/{first.json()['id']}", headers=headers).status_code == 204
+    second = _group(client, headers, NAMES[:3])
+    assert second.status_code == 201
+    _sql("UPDATE santa_groups SET event_at = ? WHERE id = ?", "2026-01-02T00:00:00+00:00", second.json()["id"])
+    assert _group(client, headers, NAMES[:3]).status_code == 201
+
+
+def test_free_groups_hold_eight_people_counting_the_organizer(client, start):
+    headers, _user_row = _auth(client)
+    nine = _group(client, headers, [*NAMES, "Nona"], organizer_index=0)
+    assert nine.status_code == 402
+    assert nine.json()["detail"] == "No plano grátis cada amigo secreto pode ter até 8 pessoas. Conheça o Wishly Plus."
+
+    group = _group(client, headers, NAMES, organizer_index=0)
+    assert group.status_code == 201, group.text
+    group_id, slug = group.json()["id"], group.json()["slug"]
+    added = client.post(f"/api/secret-santa/groups/{group_id}/participants", json={"name": "Nona"}, headers=headers)
+    assert added.status_code == 402
+
+    # Someone joining by the link never sees the plan: only that the group is full.
+    assert client.get(f"/api/secret-santa/{slug}").json()["allow_self_join"] is False
+    joined = client.post(f"/api/secret-santa/{slug}/join", json={"name": "Nona"})
+    assert joined.status_code == 409
+    assert joined.json()["detail"] == "O grupo está cheio. Avise o organizador."
+
+
+def test_plus_organizers_have_no_group_limit_and_up_to_100_people(client, start):
+    headers, user = _auth(client)
+    _give_plus(user["id"])
+    assert _group(client, headers, [*NAMES, "Nona"]).status_code == 201
+    big = _group(client, headers, [*NAMES, "Nona"])
+    assert big.status_code == 201
+    added = client.post(
+        f"/api/secret-santa/groups/{big.json()['id']}/participants", json={"name": "Décima"}, headers=headers
+    )
+    assert added.status_code == 201
+    joined = client.post(f"/api/secret-santa/{big.json()['slug']}/join", json={"name": "Onze"})
+    assert joined.status_code == 201
