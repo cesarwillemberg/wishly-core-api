@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import secrets
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
 
 MAX_PARTICIPANTS = 100
 MAX_NAME = 40
@@ -93,3 +94,36 @@ def new_slug() -> str:
 
 def valid_slug(value: str) -> bool:
     return len(value) == SLUG_LENGTH and all(char in SLUG_ALPHABET for char in value)
+
+
+def clean_wish_title(value: str | None) -> str:
+    title = _collapse(value)
+    if not title:
+        raise ValueError("Diga o que você quer ganhar.")
+    if len(title) > MAX_WISH_TITLE:
+        raise ValueError(f"O item pode ter no máximo {MAX_WISH_TITLE} caracteres.")
+    return title
+
+
+def clean_wish_url(value: str | None) -> str | None:
+    """Optional link, only http(s). It is never fetched: the person who drew you opens it."""
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    parsed = urlparse(raw)
+    if (
+        len(raw) > MAX_WISH_URL
+        or parsed.scheme.lower() not in {"http", "https"}
+        or not parsed.hostname
+        or any(char.isspace() for char in raw)
+    ):
+        raise ValueError("Use um link que comece com http:// ou https://.")
+    return raw
+
+
+def clean_wish_price(value: int | None) -> int | None:
+    if value is None:
+        return None
+    if not 0 <= value <= MAX_BUDGET_CENTS:
+        raise ValueError("Informe um preço entre R$ 0 e R$ 100.000.")
+    return value

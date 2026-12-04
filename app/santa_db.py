@@ -11,7 +11,7 @@ from typing import Any
 from uuid import uuid4
 
 from app.db import connect, utc_now
-from app.rows import SantaGroup, SantaParticipant
+from app.rows import SantaGroup, SantaParticipant, SantaWish
 from app.santa_draw import DrawError, DrawResult, draw
 from app.santa_rules import delete_after, name_key
 
@@ -405,3 +405,62 @@ def release(group_id: str, participant_id: str) -> None:
             """,
             (participant_id, group_id),
         )
+
+
+def row_to_wish(row: Row) -> SantaWish:
+    return {
+        "id": row["id"],
+        "participant_id": row["participant_id"],
+        "title": row["title"],
+        "url": row["url"],
+        "price_cents": row["price_cents"],
+        "position": int(row["position"] or 0),
+        "created_at": row["created_at"],
+    }
+
+
+def wishes(participant_id: str) -> list[SantaWish]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM santa_wishes WHERE participant_id = ? ORDER BY position, created_at",
+            (participant_id,),
+        ).fetchall()
+    return [row_to_wish(row) for row in rows]
+
+
+def add_wish(participant_id: str, title: str, url: str | None, price_cents: int | None) -> str:
+    wish_id = str(uuid4())
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM santa_wishes WHERE participant_id = ?",
+            (participant_id,),
+        ).fetchone()
+        conn.execute(
+            """
+            INSERT INTO santa_wishes (id, participant_id, title, url, price_cents, position, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (wish_id, participant_id, title, url, price_cents, int(row["next_pos"]), utc_now()),
+        )
+    return wish_id
+
+
+def get_wish(participant_id: str, wish_id: str) -> SantaWish | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM santa_wishes WHERE id = ? AND participant_id = ?", (wish_id, participant_id)
+        ).fetchone()
+    return row_to_wish(row) if row else None
+
+
+def update_wish(wish_id: str, title: str, url: str | None, price_cents: int | None) -> None:
+    with connect() as conn:
+        conn.execute(
+            "UPDATE santa_wishes SET title = ?, url = ?, price_cents = ? WHERE id = ?",
+            (title, url, price_cents, wish_id),
+        )
+
+
+def delete_wish(wish_id: str) -> None:
+    with connect() as conn:
+        conn.execute("DELETE FROM santa_wishes WHERE id = ?", (wish_id,))

@@ -23,7 +23,7 @@ from app import santa_db
 from app import santa_rules as rules
 from app.auth import current_user
 from app.limit import limit_santa_create, limit_santa_join
-from app.rows import SantaGroup, SantaParticipant, User
+from app.rows import SantaGroup, SantaParticipant, SantaWish, User
 from app.santa_draw import MIN_PEOPLE, DrawError
 
 JsonObject = dict[str, Any]
@@ -209,6 +209,20 @@ class MeResponse(BaseModel):
     seen_previous_version: bool
     # Only after the draw: the person this participant gives a gift to.
     receiver: ReceiverInfo | None
+
+
+class WishBody(BaseModel):
+    """On PATCH, only the fields sent change; `url` or `price_cents` null removes them."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    title: str | None = None
+    url: str | None = None
+    price_cents: int | None = None
+
+
+class WishListResponse(BaseModel):
+    wishes: list[Wish]
 
 
 class DrawBody(BaseModel):
@@ -525,7 +539,10 @@ def public_view(group: SantaGroup) -> JsonObject:
 
 
 def wishes_of(person: SantaParticipant) -> list[JsonObject]:
-    return []
+    return [
+        {"id": wish["id"], "title": wish["title"], "url": wish["url"], "price_cents": wish["price_cents"]}
+        for wish in santa_db.wishes(person["id"])
+    ]
 
 
 def linked_list_of(group: SantaGroup, person: SantaParticipant) -> JsonObject | None:
@@ -605,3 +622,52 @@ def mark_viewed(slug: str, x_participant_token: str | None = Header(default=None
     updated = santa_db.get_participant(group["id"], person["id"])
     assert updated is not None
     return me_payload(group, updated)
+
+
+# --- The participant's own wishes ---
+
+
+def _my_wish(person: SantaParticipant, wish_id: str) -> SantaWish:
+    found = santa_db.get_wish(person["id"], wish_id)
+    if found is None:
+        raise HTTPException(404, "Item não encontrado.")
+    return found
+
+
+@router.get("/api/secret-santa/{slug}/me/wishes", response_model=WishListResponse)
+def list_wishes(slug: str, x_participant_token: str | None = Header(default=None)) -> JsonObject:
+    person = participant_for(public_group(slug), x_participant_token)
+    return {"wishes": wishes_of(person)}
+
+
+@router.post("/api/secret-santa/{slug}/me/wishes", status_code=201, response_model=WishListResponse)
+def add_wish(slug: str, body: WishBody, x_participant_token: str | None = Header(default=None)) -> JsonObject:
+    person = participant_for(public_group(slug), x_participant_token)
+    title = rules.clean_wish_title(body.title)
+    url = rules.clean_wish_url(body.url)
+    price = rules.clean_wish_price(body.price_cents)
+    if len(santa_db.wishes(person["id"])) >= rules.MAX_WISHES:
+        raise HTTPException(409, f"Você chegou ao limite de {rules.MAX_WISHES} itens.")
+    santa_db.add_wish(person["id"], title, url, price)
+    return {"wishes": wishes_of(person)}
+
+
+@router.patch("/api/secret-santa/{slug}/me/wishes/{wish_id}", response_model=WishListResponse)
+def update_wish(
+    slug: str, wish_id: str, body: WishBody, x_participant_token: str | None = Header(default=None)
+) -> JsonObject:
+    person = participant_for(public_group(slug), x_participant_token)
+    wish = _my_wish(person, wish_id)
+    sent = body.model_fields_set
+    title = rules.clean_wish_title(body.title) if "title" in sent else wish["title"]
+    url = rules.clean_wish_url(body.url) if "url" in sent else wish["url"]
+    price = rules.clean_wish_price(body.price_cents) if "price_cents" in sent else wish["price_cents"]
+    santa_db.update_wish(wish["id"], title, url, price)
+    return {"wishes": wishes_of(person)}
+
+
+@router.delete("/api/secret-santa/{slug}/me/wishes/{wish_id}", response_model=WishListResponse)
+def delete_wish(slug: str, wish_id: str, x_participant_token: str | None = Header(default=None)) -> JsonObject:
+    person = participant_for(public_group(slug), x_participant_token)
+    santa_db.delete_wish(_my_wish(person, wish_id)["id"])
+    return {"wishes": wishes_of(person)}
