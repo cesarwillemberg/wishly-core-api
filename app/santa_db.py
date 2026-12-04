@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from app.db import connect, utc_now
 from app.rows import SantaGroup, SantaParticipant
+from app.santa_draw import DrawError, DrawResult, draw
 from app.santa_rules import delete_after, name_key
 
 Row = Any
@@ -269,3 +270,76 @@ def replace_exclusions(group_id: str, pairs: Sequence[tuple[str, str]]) -> None:
                 "INSERT INTO santa_exclusions (group_id, giver_id, receiver_id) VALUES (?, ?, ?)",
                 (group_id, giver, receiver),
             )
+
+
+def run_draw(group_id: str, expected_version: int, redo: bool) -> DrawResult | None:
+    """Draws once for `expected_version`. None means the group moved on (another click won).
+
+    The group row is locked on Postgres, and the version check in the UPDATE makes a second click
+    with the same version a no-op on both engines. Only the new draw's pairs are kept.
+    """
+    now = utc_now()
+    status = "drawn" if redo else "draft"
+    with connect() as conn:
+        lock_clause = " FOR UPDATE" if conn._postgres else ""
+        row = conn.execute(f"SELECT * FROM santa_groups WHERE id = ?{lock_clause}", (group_id,)).fetchone()
+        if row is None or int(row["draw_version"]) != expected_version or row["status"] != status:
+            return None
+        people = [
+            item["id"]
+            for item in conn.execute(
+                "SELECT id FROM santa_participants WHERE group_id = ? ORDER BY created_at, name_key", (group_id,)
+            ).fetchall()
+        ]
+        forbidden = [
+            (item["giver_id"], item["receiver_id"])
+            for item in conn.execute(
+                "SELECT giver_id, receiver_id FROM santa_exclusions WHERE group_id = ?", (group_id,)
+            ).fetchall()
+        ]
+        result = draw(people, forbidden, bool(row["avoid_reciprocal"]))
+        if isinstance(result, DrawError):
+            return result
+        version = expected_version + 1
+        cursor = conn.execute(
+            """
+            UPDATE santa_groups
+            SET status = 'drawn', draw_version = ?, relaxed = ?, drawn_at = ?, updated_at = ?
+            WHERE id = ? AND draw_version = ? AND status = ?
+            """,
+            (version, 1 if result.relaxed else 0, now, now, group_id, expected_version, status),
+        )
+        if cursor.rowcount == 0:
+            return None
+        conn.execute("DELETE FROM santa_assignments WHERE group_id = ?", (group_id,))
+        for giver, receiver in result.pairs:
+            conn.execute(
+                "INSERT INTO santa_assignments (group_id, draw_version, giver_id, receiver_id) VALUES (?, ?, ?, ?)",
+                (group_id, version, giver, receiver),
+            )
+    return result
+
+
+def reopen(group_id: str) -> bool:
+    now = utc_now()
+    with connect() as conn:
+        cursor = conn.execute(
+            """
+            UPDATE santa_groups SET status = 'draft', relaxed = 0, drawn_at = NULL, updated_at = ?
+            WHERE id = ? AND status = 'drawn'
+            """,
+            (now, group_id),
+        )
+        if cursor.rowcount == 0:
+            return False
+        conn.execute("DELETE FROM santa_assignments WHERE group_id = ?", (group_id,))
+    return True
+
+
+def receiver_of(group_id: str, version: int, giver_id: str) -> str | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT receiver_id FROM santa_assignments WHERE group_id = ? AND draw_version = ? AND giver_id = ?",
+            (group_id, version, giver_id),
+        ).fetchone()
+    return row["receiver_id"] if row else None

@@ -21,6 +21,7 @@ from app import santa_rules as rules
 from app.auth import current_user
 from app.limit import limit_santa_create
 from app.rows import SantaGroup, SantaParticipant, User
+from app.santa_draw import MIN_PEOPLE, DrawError
 
 JsonObject = dict[str, Any]
 router = APIRouter()
@@ -117,6 +118,15 @@ class ExclusionsBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     pairs: list[tuple[str, str]] = []
+
+
+class DrawBody(BaseModel):
+    """`expected_version` is the `draw_version` the organizer saw, so two clicks draw only once."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    expected_version: int
+    redo: bool = False
 
 
 # --- Helpers ---
@@ -331,3 +341,34 @@ def replace_exclusions(group_id: str, body: ExclusionsBody, user: User = Depends
             raise HTTPException(400, "Revise as restrições: escolha duas pessoas diferentes do grupo.")
     santa_db.replace_exclusions(group["id"], body.pairs)
     return organizer_group(group)
+
+
+def _impossible_message(error: DrawError, names: dict[str, str]) -> str:
+    name = names.get(error.blocked_id or "")
+    if name and error.blocked_role == "giver":
+        return f"{name} não pode tirar ninguém. Tire uma restrição."
+    if name and error.blocked_role == "receiver":
+        return f"Ninguém pode tirar {name}. Tire uma restrição."
+    return "Não dá para sortear com essas restrições. Tire alguma e tente de novo."
+
+
+@router.post("/api/secret-santa/groups/{group_id}/draw", response_model=OrganizerGroup)
+def draw_group(group_id: str, body: DrawBody, user: User = Depends(current_user)) -> JsonObject:
+    group = owned_group(group_id, user)
+    people = santa_db.participants(group["id"])
+    if len(people) < MIN_PEOPLE:
+        raise HTTPException(400, "Chame pelo menos 3 pessoas para sortear.")
+    result = santa_db.run_draw(group["id"], body.expected_version, body.redo)
+    if result is None:
+        raise HTTPException(409, "O sorteio já foi feito. Atualize a página.")
+    if isinstance(result, DrawError):
+        raise HTTPException(400, _impossible_message(result, {person["id"]: person["name"] for person in people}))
+    return organizer_group(owned_group(group_id, user))
+
+
+@router.post("/api/secret-santa/groups/{group_id}/reopen", response_model=OrganizerGroup)
+def reopen_group(group_id: str, user: User = Depends(current_user)) -> JsonObject:
+    group = owned_group(group_id, user)
+    if not santa_db.reopen(group["id"]):
+        raise HTTPException(409, "O grupo já está aberto para editar.")
+    return organizer_group(owned_group(group_id, user))
