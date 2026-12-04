@@ -6,10 +6,11 @@ and offer Wishly Plus. They never answer 401, which the web reads as an expired 
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from app import db, plan_db, plans
 from app.auth import current_user
@@ -46,6 +47,10 @@ class PlanResponse(BaseModel):
     plus_until: str | None
     limits: PlanLimits
     usage: PlanUsage
+    # Plus ran out: lists past the free limits are read-only. `editable_lists` are the own lists
+    # that stay editable (the chosen ones, or the oldest).
+    restricted: bool = False
+    editable_lists: list[str] = []
 
 
 def limit_reached(kind: plans.LimitKind, message: str | None = None) -> HTTPException:
@@ -55,6 +60,7 @@ def limit_reached(kind: plans.LimitKind, message: str | None = None) -> HTTPExce
 def plan_payload(user: User) -> JsonObject:
     now = plans.now_utc()
     limits = plans.limits_for(user, now)
+    restricted = plans.restricted(user, now)
     return {
         "plan": plans.plan_of(user, now),
         "enforced": plans.enforced(now),
@@ -69,6 +75,8 @@ def plan_payload(user: User) -> JsonObject:
             "santa_people": limits.santa_people,
         },
         "usage": plan_db.usage(user["id"]),
+        "restricted": restricted,
+        "editable_lists": kept_own_lists(user) if restricted else [],
     }
 
 
@@ -131,6 +139,70 @@ def require_santa_people(owner_id: str, count: int) -> None:
     if capacity < MAX_PARTICIPANTS:
         raise limit_reached("santa_people")
     raise HTTPException(409, f"O grupo já tem {MAX_PARTICIPANTS} pessoas.")
+
+
+def kept_own_lists(user: User) -> list[str]:
+    """The own lists that stay editable once Plus ends: the chosen ones, then the oldest."""
+    return plans.keep_editable(plan_db.owned_list_ids(user["id"]), user["editable_lists"], plans.FREE_OWN_LISTS)
+
+
+def kept_memberships(user: User) -> list[str]:
+    """The lists of other people that stay editable once Plus ends: the first one joined."""
+    return plan_db.membership_ids(user["id"])[: plans.FREE_MEMBERSHIPS]
+
+
+def writable_lists(user: User, lists: Sequence[Mapping[str, Any]]) -> set[str]:
+    """Which of `lists` (rows with `id`, `user_id` and `role`) `user` may change.
+
+    A list is read-only when its owner's Plus ran out and it is past the owner's free lists, or,
+    for a member, when it is past the member's own free membership. Legacy accounts never are.
+    """
+    if not plans.enforced():
+        return {entry["id"] for entry in lists}
+    owners: dict[str, set[str] | None] = {}
+
+    def owner_kept(owner_id: str) -> set[str] | None:
+        if owner_id not in owners:
+            owner = user if owner_id == user["id"] else db.get_user(owner_id)
+            owners[owner_id] = set(kept_own_lists(owner)) if owner and plans.restricted(owner) else None
+        return owners[owner_id]
+
+    member_kept = set(kept_memberships(user)) if plans.restricted(user) else None
+    allowed: set[str] = set()
+    for entry in lists:
+        kept = owner_kept(entry["user_id"])
+        if kept is not None and entry["id"] not in kept:
+            continue
+        if entry["role"] != "owner" and member_kept is not None and entry["id"] not in member_kept:
+            continue
+        allowed.add(entry["id"])
+    return allowed
+
+
+def require_writable(found: Mapping[str, Any], user: User) -> None:
+    if found["id"] not in writable_lists(user, [found]):
+        raise HTTPException(402, plans.READ_ONLY_MESSAGE)
+
+
+class EditableListsBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    list_ids: list[str] = []
+
+
+@router.put("/api/me/plan/editable-lists", response_model=PlanResponse)
+def put_editable_lists(body: EditableListsBody, user: User = Depends(current_user)) -> JsonObject:
+    """Which own lists stay editable on the free plan. Only own lists, at most the free limit."""
+    owned = set(plan_db.owned_list_ids(user["id"]))
+    chosen: list[str] = []
+    for list_id in body.list_ids:
+        if list_id not in owned:
+            raise HTTPException(400, "Escolha só listas suas.")
+        if list_id not in chosen:
+            chosen.append(list_id)
+    if len(chosen) > plans.FREE_OWN_LISTS:
+        raise HTTPException(400, f"Escolha até {plans.FREE_OWN_LISTS} listas.")
+    stored = plan_db.set_editable_lists(user["id"], chosen)
+    return plan_payload(stored or user)
 
 
 @router.get("/api/me/plan", response_model=PlanResponse)

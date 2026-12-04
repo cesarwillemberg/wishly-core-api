@@ -463,3 +463,121 @@ def test_plus_organizers_have_no_group_limit_and_up_to_100_people(client, start)
     assert added.status_code == 201
     joined = client.post(f"/api/secret-santa/{big.json()['slug']}/join", json={"name": "Onze"})
     assert joined.status_code == 201
+
+
+# --- Read-only after Plus ---
+
+
+def _end_plus(user_id):
+    past = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    _sql("UPDATE users SET plus_status = 'canceled', plus_until = NULL, plus_ended_at = ? WHERE id = ?", past, user_id)
+
+
+def _age_list(list_id, days):
+    created = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    _sql("UPDATE lists SET created_at = ? WHERE id = ?", created, list_id)
+
+
+@pytest.fixture()
+def lapsed(client, start, shop):
+    """An account that had Plus, made four lists with an item each, and then lost Plus."""
+    headers, user = _auth(client)
+    _give_plus(user["id"])
+    first = _lists(client, headers)[0]["id"]
+    ids = [first] + [_new_list(client, headers, f"Lista {n}").json()["id"] for n in range(1, 4)]
+    for age, list_id in zip((40, 30, 20, 10), ids, strict=True):
+        _age_list(list_id, age)
+    items = [_add_item(client, headers, list_id).json()["id"] for list_id in ids]
+    _end_plus(user["id"])
+    return headers, user, ids, items
+
+
+def test_after_plus_the_two_oldest_lists_stay_editable(client, lapsed):
+    headers, _user_row, ids, items = lapsed
+    writable = {entry["id"]: entry["writable"] for entry in _lists(client, headers)}
+    assert writable == {ids[0]: True, ids[1]: True, ids[2]: False, ids[3]: False}
+    assert _add_item(client, headers, ids[0]).status_code == 201
+    refused = _add_item(client, headers, ids[2])
+    assert refused.status_code == 402
+    assert refused.json()["detail"] == "Esta lista está só para leitura no plano grátis. Conheça o Wishly Plus."
+    for method, path, body in (
+        ("patch", f"/api/items/{items[2]}", {"name": "Outro"}),
+        ("post", f"/api/items/{items[2]}/refresh", None),
+        ("post", f"/api/lists/{ids[2]}/categories", {"name": "Cozinha"}),
+        ("patch", f"/api/lists/{ids[2]}", {"name": "Renomeada"}),
+        ("patch", f"/api/lists/{ids[2]}/settings", {"budget": 100}),
+    ):
+        assert client.request(method, path, json=body, headers=headers).status_code == 402, path
+    snapshot = client.get(f"/api/lists/{ids[2]}/items", headers=headers)
+    assert snapshot.status_code == 200 and snapshot.json()["list"]["writable"] is False
+    assert client.get("/api/me/plan", headers=headers).json()["editable_lists"] == ids[:2]
+
+
+def test_a_read_only_list_can_still_be_emptied_unshared_and_deleted(client, lapsed):
+    headers, _user_row, ids, items = lapsed
+    assert client.delete(f"/api/items/{items[3]}", headers=headers).status_code == 204
+    assert client.delete(f"/api/lists/{ids[3]}/share", headers=headers).status_code == 200
+    assert client.delete(f"/api/lists/{ids[3]}", headers=headers).status_code == 204
+    # With one list fewer, the third oldest is still past the two kept ones.
+    assert _add_item(client, headers, ids[2]).status_code == 402
+    assert client.delete(f"/api/lists/{ids[1]}", headers=headers).status_code == 204
+    assert _add_item(client, headers, ids[2]).status_code == 201
+
+
+def test_the_editable_lists_can_be_chosen(client, lapsed):
+    headers, _user_row, ids, _items = lapsed
+    chosen = client.put("/api/me/plan/editable-lists", json={"list_ids": [ids[3], ids[2]]}, headers=headers)
+    assert chosen.status_code == 200, chosen.text
+    assert chosen.json()["editable_lists"] == [ids[3], ids[2]]
+    assert _add_item(client, headers, ids[3]).status_code == 201
+    assert _add_item(client, headers, ids[0]).status_code == 402
+    assert client.put("/api/me/plan/editable-lists", json={"list_ids": ids[:3]}, headers=headers).status_code == 400
+    other, _other_user = _auth(client, "bia@example.com")
+    foreign = _lists(client, other)[0]["id"]
+    refused = client.put("/api/me/plan/editable-lists", json={"list_ids": [foreign]}, headers=headers)
+    assert refused.status_code == 400
+
+
+def test_legacy_accounts_never_become_read_only(client, lapsed):
+    headers, user, ids, _items = lapsed
+    _make_legacy(user["id"])
+    assert all(entry["writable"] for entry in _lists(client, headers))
+    assert _add_item(client, headers, ids[3]).status_code == 201
+
+
+def test_a_member_past_the_free_membership_reads_the_other_lists(client, start, shop):
+    ana, _ana_user = _auth(client)
+    bia, _bia_user = _auth(client, "bia@example.com")
+    guest, guest_user = _auth(client, "caio@example.com")
+    _give_plus(guest_user["id"])
+    ana_list = _lists(client, ana)[0]["id"]
+    bia_list = _lists(client, bia)[0]["id"]
+    for owner, list_id in ((ana, ana_list), (bia, bia_list)):
+        code = _invite_code(client, owner, list_id, "editor")
+        assert client.post(f"/api/invites/{code}/accept", headers=guest).status_code == 200
+    _sql(
+        "UPDATE list_members SET created_at = ? WHERE list_id = ? AND user_id = ?",
+        "2026-02-01",
+        ana_list,
+        guest_user["id"],
+    )
+    _sql(
+        "UPDATE list_members SET created_at = ? WHERE list_id = ? AND user_id = ?",
+        "2026-03-01",
+        bia_list,
+        guest_user["id"],
+    )
+    _end_plus(guest_user["id"])
+    assert _add_item(client, guest, ana_list).status_code == 201
+    assert _add_item(client, guest, bia_list).status_code == 402
+    # The owner of that list is not affected.
+    assert _add_item(client, bia, bia_list).status_code == 201
+    # Reserving and leaving stay open.
+    assert client.post(f"/api/lists/{bia_list}/leave", headers=guest).status_code == 204
+
+
+def test_without_plans_start_nothing_is_read_only(client, lapsed, monkeypatch):
+    headers, _user_row, ids, _items = lapsed
+    monkeypatch.delenv("WISHLY_PLANS_START")
+    assert all(entry["writable"] for entry in _lists(client, headers))
+    assert _add_item(client, headers, ids[3]).status_code == 201
