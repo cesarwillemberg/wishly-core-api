@@ -591,6 +591,25 @@ def test_old_accounts_are_asked_to_complete_the_profile(client):
     assert done.json()["profile_complete"] is True
     assert client.get("/api/me", headers=headers).json()["profile_complete"] is True
 
+    # Once saved, the CPF cannot be changed, and a refused request writes nothing.
+    again = client.patch(
+        "/api/me/profile",
+        json={"cpf": OTHER_CPF, "password": "senha-forte", "birth_date": "1990-01-01"},
+        headers=headers,
+    )
+    assert again.status_code == 403
+    assert again.json()["detail"] == "O CPF não pode ser alterado depois de cadastrado."
+    profile = client.get("/api/me/profile", headers=headers).json()
+    assert profile["cpf_masked"] == "***.982.247-**"
+    assert profile["birth_date"] == "1985-02-03"
+
+
+def test_a_cpf_from_sign_up_cannot_be_changed(client):
+    headers, _user = _confirmed(client)
+    refused = client.patch("/api/me/profile", json={"cpf": OTHER_CPF, "password": PASSWORD}, headers=headers)
+    assert refused.status_code == 403
+    assert client.get("/api/me/profile", headers=headers).json()["cpf_masked"] == "***.982.247-**"
+
 
 def test_a_cpf_belongs_to_one_account_and_profiles_are_private(client):
     owner, _user = _confirmed(client)
