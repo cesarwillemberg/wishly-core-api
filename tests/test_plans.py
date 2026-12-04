@@ -256,3 +256,151 @@ def test_no_list_limit_without_plans_start_or_with_plus(client, start, monkeypat
     other, _other_user = _auth(client, "bia@example.com")
     for n in range(3):
         assert _new_list(client, other, f"Livre {n}").status_code == 201
+
+
+# --- Sharing and taking part ---
+
+
+def _lists(client, headers):
+    return client.get("/api/lists", headers=headers).json()["lists"]
+
+
+def _invite_code(client, headers, list_id, role="viewer"):
+    response = client.post(f"/api/lists/{list_id}/invites/{role}", headers=headers)
+    assert response.status_code == 200, response.text
+    return response.json()[f"invite_{role}_url"].rsplit("/", 1)[1]
+
+
+def _two_lists(client, headers):
+    first = _lists(client, headers)[0]["id"]
+    second = _new_list(client, headers).json()["id"]
+    return first, second
+
+
+def test_free_accounts_share_one_list_in_any_way(client, start):
+    headers, _user_row = _auth(client)
+    first, second = _two_lists(client, headers)
+    assert client.post(f"/api/lists/{first}/share", headers=headers).status_code == 200
+    # More ways to share the same list are free.
+    _invite_code(client, headers, first, "editor")
+    assert client.post(f"/api/lists/{first}/share/regenerate", headers=headers).status_code == 200
+
+    expected = "No plano grátis você pode compartilhar 1 lista. Pare de compartilhar a outra ou conheça o Wishly Plus."
+    for method, path, body in (
+        ("post", f"/api/lists/{second}/share", None),
+        ("post", f"/api/lists/{second}/share/regenerate", None),
+        ("post", f"/api/lists/{second}/invites/viewer", None),
+        ("post", f"/api/lists/{second}/invites/editor/regenerate", None),
+        ("post", f"/api/lists/{second}/email-invites", {"email": "nova@example.com", "role": "viewer"}),
+    ):
+        refused = client.request(method, path, json=body, headers=headers)
+        assert refused.status_code == 402, (path, refused.text)
+        assert refused.json()["detail"] == expected
+    assert second not in {entry["id"] for entry in _lists(client, headers) if entry["share_path"]}
+
+
+def test_unsharing_frees_the_slot(client, start):
+    headers, _user_row = _auth(client)
+    first, second = _two_lists(client, headers)
+    client.post(f"/api/lists/{first}/share", headers=headers)
+    _invite_code(client, headers, first)
+    assert client.post(f"/api/lists/{second}/share", headers=headers).status_code == 402
+    # Revoking stays allowed, and the list counts as shared until every way is gone.
+    assert client.delete(f"/api/lists/{first}/share", headers=headers).status_code == 200
+    assert client.post(f"/api/lists/{second}/share", headers=headers).status_code == 402
+    assert client.delete(f"/api/lists/{first}/invites/viewer", headers=headers).status_code == 200
+    assert client.post(f"/api/lists/{second}/share", headers=headers).status_code == 200
+
+
+def test_a_member_or_a_pending_e_mail_invite_also_shares_the_list(client, start, monkeypatch):
+    from app import main
+
+    monkeypatch.setattr(main, "_deliver_email_invite", lambda invite, *, list_name, token: None)
+    headers, _user_row = _auth(client)
+    _guest, _guest_user = _auth(client, "bia@example.com")
+    first, second = _two_lists(client, headers)
+    added = client.post(
+        f"/api/lists/{first}/members", json={"email": "bia@example.com", "role": "viewer"}, headers=headers
+    )
+    assert added.status_code == 200, added.text
+    assert client.post(f"/api/lists/{second}/share", headers=headers).status_code == 402
+
+    other, _other_user = _auth(client, "caio@example.com")
+    one, two = _two_lists(client, other)
+    invited = client.post(
+        f"/api/lists/{one}/email-invites", json={"email": "ninguem@example.com", "role": "viewer"}, headers=other
+    )
+    assert invited.status_code == 200, invited.text
+    assert client.post(f"/api/lists/{two}/share", headers=other).status_code == 402
+
+
+def test_free_accounts_join_one_list_of_someone_else(client, start):
+    ana, _ana_user = _auth(client)
+    bia, _bia_user = _auth(client, "bia@example.com")
+    guest, _guest_user = _auth(client, "caio@example.com")
+    ana_list = _lists(client, ana)[0]["id"]
+    bia_list = _lists(client, bia)[0]["id"]
+    ana_code = _invite_code(client, ana, ana_list, "viewer")
+    bia_code = _invite_code(client, bia, bia_list, "editor")
+
+    assert client.post(f"/api/invites/{ana_code}/accept", headers=guest).status_code == 200
+    refused = client.post(f"/api/invites/{bia_code}/accept", headers=guest)
+    assert refused.status_code == 402
+    assert refused.json()["detail"].startswith("No plano grátis você pode participar de 1 lista de outra pessoa.")
+    # Accepting the same list again, even with another role, is a role change and stays free.
+    ana_editor = _invite_code(client, ana, ana_list, "editor")
+    assert client.post(f"/api/invites/{ana_editor}/accept", headers=guest).json()["role"] == "editor"
+    # Leaving frees the slot.
+    assert client.post(f"/api/lists/{ana_list}/leave", headers=guest).status_code == 204
+    assert client.post(f"/api/invites/{bia_code}/accept", headers=guest).status_code == 200
+
+
+def test_owners_adding_a_full_account_get_a_409_about_that_person(client, start):
+    ana, _ana_user = _auth(client)
+    bia, _bia_user = _auth(client, "bia@example.com")
+    _guest, _guest_user = _auth(client, "caio@example.com")
+    ana_list = _lists(client, ana)[0]["id"]
+    bia_list = _lists(client, bia)[0]["id"]
+    body = {"email": "caio@example.com", "role": "viewer"}
+    assert client.post(f"/api/lists/{ana_list}/members", json=body, headers=ana).status_code == 200
+    for path in (f"/api/lists/{bia_list}/members", f"/api/lists/{bia_list}/email-invites"):
+        refused = client.post(path, json=body, headers=bia)
+        assert refused.status_code == 409, (path, refused.text)
+        assert refused.json()["detail"].startswith("Essa pessoa já participa de outra lista no plano grátis.")
+    # A role change for someone already in the list is not a new membership.
+    again = client.post(f"/api/lists/{ana_list}/members", json={**body, "role": "editor"}, headers=ana)
+    assert again.status_code == 200
+
+
+def test_e_mail_invites_check_the_slot_of_who_accepts(client, start, monkeypatch):
+    from app import main
+
+    tokens = []
+    monkeypatch.setattr(main, "_deliver_email_invite", lambda invite, *, list_name, token: tokens.append(token))
+    ana, _ana_user = _auth(client)
+    bia, _bia_user = _auth(client, "bia@example.com")
+    ana_list = _lists(client, ana)[0]["id"]
+    bia_list = _lists(client, bia)[0]["id"]
+    body = {"email": "caio@example.com", "role": "viewer"}
+    assert client.post(f"/api/lists/{ana_list}/email-invites", json=body, headers=ana).json()["kind"] == "invite"
+    assert client.post(f"/api/lists/{bia_list}/email-invites", json=body, headers=bia).json()["kind"] == "invite"
+
+    guest, _guest_user = _auth(client, "caio@example.com")
+    assert client.post(f"/api/invites/{tokens[0]}/accept", headers=guest).status_code == 200
+    assert client.post(f"/api/invites/{tokens[1]}/accept", headers=guest).status_code == 402
+    # The first invite, already accepted, still answers as before.
+    assert client.post(f"/api/invites/{tokens[0]}/accept", headers=guest).status_code == 200
+
+
+def test_plus_and_no_plans_start_lift_the_sharing_limits(client, start, monkeypatch):
+    headers, user = _auth(client)
+    _give_plus(user["id"])
+    first, second = _two_lists(client, headers)
+    assert client.post(f"/api/lists/{first}/share", headers=headers).status_code == 200
+    assert client.post(f"/api/lists/{second}/share", headers=headers).status_code == 200
+    monkeypatch.delenv("WISHLY_PLANS_START", raising=False)
+    other, _other_user = _auth(client, "bia@example.com")
+    one = _lists(client, other)[0]["id"]
+    two = _new_list(client, other).json()["id"]
+    assert client.post(f"/api/lists/{one}/share", headers=other).status_code == 200
+    assert client.post(f"/api/lists/{two}/share", headers=other).status_code == 200

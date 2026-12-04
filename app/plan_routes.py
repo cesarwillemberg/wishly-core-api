@@ -78,6 +78,35 @@ def require_list_slot(user: User) -> None:
         raise limit_reached("own_lists")
 
 
+INVITEE_FULL = (
+    "Essa pessoa já participa de outra lista no plano grátis. Ela precisa sair da outra lista ou assinar o Wishly Plus."
+)
+
+
+def require_share_slot(list_id: str, user: User) -> None:
+    """Before anything that shares an own list. A list already shared does not count against itself."""
+    limit = plans.limits_for(user).shared_lists
+    if limit is None or plan_db.is_shared(list_id):
+        return
+    if len(plan_db.shared_list_ids(user["id"])) >= limit:
+        raise limit_reached("shared_lists")
+
+
+def require_member_slot(list_id: str, member: User, *, added_by_owner: bool = False) -> None:
+    """Before `member` joins someone else's list. The member's plan decides; a role change is free.
+
+    When the owner adds the person, the owner cannot fix it by subscribing, so the answer is a 409
+    that says the limit is the other person's.
+    """
+    limit = plans.limits_for(member).memberships
+    if limit is None or plan_db.is_member(list_id, member["id"]):
+        return
+    if len(plan_db.membership_ids(member["id"])) >= limit:
+        if added_by_owner:
+            raise HTTPException(409, INVITEE_FULL)
+        raise limit_reached("memberships")
+
+
 @router.get("/api/me/plan", response_model=PlanResponse)
 def get_plan(user: User = Depends(current_user)) -> JsonObject:
     return plan_payload(user)
