@@ -89,5 +89,13 @@ services:
         sync: false
       - key: STRIPE_PRICE_PASS_SANTA
         sync: false
+      # Affiliate codes, all optional (app/affiliate.py). Items then carry `buy_url` with the code.
+      # AFFILIATE_AWIN_MERCHANTS is a comma list of domain:merchant_id, e.g. kabum.com.br:17729.
+      - key: AFFILIATE_AMAZON_TAG
+        sync: false
+      - key: AFFILIATE_AWIN_ID
+        sync: false
+      - key: AFFILIATE_AWIN_MERCHANTS
+        sync: false
       - key: PYTHONUNBUFFERED
         value: "1"

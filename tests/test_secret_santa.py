@@ -609,6 +609,8 @@ def test_wishes_crud_and_the_drawer_sees_them(client):
         "title": "Caneca",
         "url": "http://loja.example/caneca",
         "price_cents": None,
+        # No affiliate code configured: the link a click opens is the saved one.
+        "buy_url": "http://loja.example/caneca",
     }
     removed = client.delete(f"{url}/{listed[2]['id']}", headers=ana).json()
     assert [w["title"] for w in removed["wishes"]] == ["Livro", "Caneca"]
