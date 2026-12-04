@@ -19,7 +19,7 @@ TERMS_VERSION = "2026-12-03"
 PRIVACY_VERSION = "2026-12-03"
 MIN_AGE = 13
 MIN_BIRTH_YEAR = 1900
-NEW_PASSWORD_MIN = 10
+NEW_PASSWORD_MIN = 12
 PASSWORD_MAX = 200
 GENDERS = ("masculino", "feminino", "outro")
 BR_STATES = (
@@ -172,7 +172,7 @@ def clean_address(data: dict[str, str | None]) -> dict[str, str | None]:
 
 
 def new_password_error(password: str | None, *, email: str = "") -> str | None:
-    """Why a new password is refused, or None. Logins keep accepting the old 8-character passwords."""
+    """Why a new password is refused, or None. Logins keep accepting older, weaker passwords."""
     value = password or ""
     if len(value) > PASSWORD_MAX:
         return "A senha é longa demais."
@@ -180,6 +180,9 @@ def new_password_error(password: str | None, *, email: str = "") -> str | None:
         return f"A senha precisa ter pelo menos {NEW_PASSWORD_MIN} caracteres."
     if not re.search(r"[A-Za-zÀ-ÿ]", value) or not re.search(r"\d", value):
         return "Use letras e números na senha."
+    # Anything that is not a letter or a digit counts, spaces included. Keep in step with the web.
+    if not re.search(r"[^A-Za-zÀ-ÿ0-9]", value):
+        return "Use pelo menos um caractere especial, como ! @ # $."
     lowered = value.lower()
     if lowered in COMMON_PASSWORDS or len(set(lowered)) < 4:
         return "Essa senha é muito comum. Escolha outra."

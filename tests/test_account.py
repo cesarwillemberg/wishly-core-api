@@ -122,11 +122,12 @@ def test_birth_date_rules():
 @pytest.mark.parametrize(
     ("password", "problem"),
     [
-        ("curta1", "A senha precisa ter pelo menos 10 caracteres."),
-        ("somenteletras", "Use letras e números na senha."),
-        ("12345678901", "Use letras e números na senha."),
-        ("senha12345", "Essa senha é muito comum. Escolha outra."),
-        ("aaaaaaaaa1", "Essa senha é muito comum. Escolha outra."),
+        ("curta1!", "A senha precisa ter pelo menos 12 caracteres."),
+        ("Abcdefghi1!", "A senha precisa ter pelo menos 12 caracteres."),
+        ("somente-letras", "Use letras e números na senha."),
+        ("123456789012!", "Use letras e números na senha."),
+        ("Abcdefghij12", "Use pelo menos um caractere especial, como ! @ # $."),
+        ("aaaaaaaaaa1!", "Essa senha é muito comum. Escolha outra."),
         ("x" * 201, "A senha é longa demais."),
     ],
 )
@@ -137,6 +138,11 @@ def test_weak_new_passwords_are_refused(password, problem):
 def test_password_cannot_contain_the_email_name():
     assert rules.new_password_error("mariasouza2026!", email="mariasouza@example.com") is not None
     assert rules.new_password_error(PASSWORD, email="maria@example.com") is None
+
+
+def test_any_character_that_is_not_a_letter_or_digit_counts_as_special():
+    for password in ("Abcdefgh 123", "Abcdefghij1#", "Abcdefghij1€", "Abcdefghij1_"):
+        assert rules.new_password_error(password) is None, password
 
 
 def test_foreign_address_has_free_text_and_no_district_requirement():
@@ -240,7 +246,8 @@ def test_signup_validation_messages(client):
         ({"postal_code": "123"}, "Informe um CEP com 8 números."),
         ({"state": "ZZ"}, "Escolha o estado."),
         ({"street": ""}, "Informe a rua."),
-        ({"password": "curta1"}, "A senha precisa ter pelo menos 10 caracteres."),
+        ({"password": "curta1"}, "A senha precisa ter pelo menos 12 caracteres."),
+        ({"password": "Abcdefghij12"}, "Use pelo menos um caractere especial, como ! @ # $."),
         ({"accept_terms": False}, "Aceite os Termos de Uso e a Política de Privacidade para continuar."),
         ({"accept_privacy": False}, "Aceite os Termos de Uso e a Política de Privacidade para continuar."),
         ({"terms_version": "1999-01-01"}, "Os termos foram atualizados. Recarregue a página e aceite de novo."),
