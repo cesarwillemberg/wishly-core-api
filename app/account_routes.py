@@ -229,7 +229,7 @@ class ProfileResponse(BaseModel):
 
 
 class ProfileUpdate(BaseModel):
-    """Only the fields sent change. A CPF change needs the current password."""
+    """Only the fields sent change. The CPF can be set once, with the current password; never changed after."""
 
     model_config = ConfigDict(extra="ignore")
     full_name: str | None = None
@@ -634,6 +634,8 @@ def patch_profile(
     gender = rules.clean_gender(body.gender) if "gender" in sent else None
     cpf: str | None = None
     if "cpf" in sent:
+        if user["has_cpf"]:
+            raise HTTPException(403, "O CPF não pode ser alterado depois de cadastrado.")
         cpf = rules.clean_cpf(body.cpf)
         address = db.get_address(user["id"])
         if address is not None and address["country"] != "BR":
