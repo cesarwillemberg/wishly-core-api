@@ -41,6 +41,14 @@ class User(TypedDict):
     email_verified_at: str | None
     terms_version: str | None
     privacy_version: str | None
+    # Wishly Plus (migration 018). `plus_until` is the end of the paid period plus the grace days;
+    # `editable_lists` holds the lists picked to stay editable once Plus ends.
+    stripe_customer_id: str | None
+    stripe_subscription_id: str | None
+    plus_status: str | None
+    plus_until: str | None
+    plus_ended_at: str | None
+    editable_lists: list[str]
 
     # Derived in `row_to_user`.
     email_verified: bool
