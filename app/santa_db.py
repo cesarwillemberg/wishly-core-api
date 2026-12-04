@@ -53,6 +53,7 @@ def row_to_participant(row: Row) -> SantaParticipant:
         "first_viewed_at": row["first_viewed_at"],
         "viewed_version": int(row["viewed_version"] or 0),
         "created_at": row["created_at"],
+        "user_id": row["user_id"],
     }
 
 
@@ -79,8 +80,12 @@ def create_group(
     fields: Mapping[str, Any],
     names: Sequence[str],
     exclusions: Sequence[tuple[int, int]],
+    organizer_index: int | None = None,
 ) -> SantaGroup:
-    """Group, people and exclusions in one go. `exclusions` are (giver, receiver) indexes in `names`."""
+    """Group, people and exclusions in one go. `exclusions` are (giver, receiver) indexes in `names`.
+
+    `organizer_index` is the person who is the organizer: tied to their account and counted as joined.
+    """
     now = utc_now()
     group_id = str(uuid4())
     with connect() as conn:
@@ -107,6 +112,11 @@ def create_group(
             ),
         )
         ids = [_insert_participant(conn, group_id, name, now) for name in names]
+        if organizer_index is not None:
+            conn.execute(
+                "UPDATE santa_participants SET user_id = ?, claimed_at = ? WHERE id = ?",
+                (owner_id, now, ids[organizer_index]),
+            )
         for giver, receiver in set(exclusions):
             conn.execute(
                 "INSERT INTO santa_exclusions (group_id, giver_id, receiver_id) VALUES (?, ?, ?)",
@@ -394,12 +404,12 @@ def mark_viewed(participant_id: str, version: int) -> None:
 
 
 def release(group_id: str, participant_id: str) -> None:
-    """Frees a name for someone else: the token, e-mail and linked list go; the wishes stay."""
+    """Frees a name for someone else: the token, account, e-mail and linked list go; the wishes stay."""
     with connect() as conn:
         conn.execute(
             """
             UPDATE santa_participants
-            SET claimed_at = NULL, token_hash = NULL, email = NULL, email_consent_at = NULL,
+            SET claimed_at = NULL, token_hash = NULL, user_id = NULL, email = NULL, email_consent_at = NULL,
                 wishlist_list_id = NULL, first_viewed_at = NULL, viewed_version = 0
             WHERE id = ? AND group_id = ?
             """,

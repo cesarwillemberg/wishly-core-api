@@ -162,7 +162,7 @@ def test_secret_santa_models_are_in_openapi():
     group = schema["components"]["schemas"]["OrganizerGroup"]["properties"]
     assert "participants" in group and "delete_after" in group
     person = schema["components"]["schemas"]["OrganizerParticipant"]["properties"]
-    assert set(person) == {"id", "name", "claimed", "viewed", "has_wishlist"}
+    assert set(person) == {"id", "name", "claimed", "viewed", "has_wishlist", "is_me"}
     # Two models with one name get module-prefixed names, which would rename an existing schema.
     assert not [name for name in schema["components"]["schemas"] if name.startswith("app__")]
     assert "/api/secret-santa/{slug}/items/{item_id}/image" not in paths
@@ -948,3 +948,70 @@ def test_cleanup_deletes_only_expired_groups(client, monkeypatch):
         people = conn.execute("SELECT COUNT(*) AS n FROM santa_participants WHERE group_id = ?", (old["id"],))
         assert people.fetchone()["n"] == 0
     assert client.post(url, headers={"X-Cron-Secret": "segredo-do-cron"}).json() == {"deleted": 0}
+
+
+# --- The organizer taking part ---
+
+
+def test_organizer_can_be_in_the_group_from_the_start(client):
+    headers, user = _auth(client)
+    group = _create(client, headers, participants=["Olga", "Bia", "Caio"], organizer_index=0)
+    olga = next(p for p in group["participants"] if p["name"] == "Olga")
+    assert olga["is_me"] is True and olga["claimed"] is True
+    assert all(not p["is_me"] for p in group["participants"] if p["name"] != "Olga")
+    listed = client.get("/api/secret-santa/groups", headers=headers).json()["groups"][0]
+    assert (listed["joined"], listed["total"]) == (1, 3)
+
+    from app import db
+
+    with db.connect() as conn:
+        row = conn.execute("SELECT user_id, token_hash FROM santa_participants WHERE id = ?", (olga["id"],)).fetchone()
+    assert row["user_id"] == user["id"] and row["token_hash"] is None
+
+    public = client.get(f"/api/secret-santa/{group['slug']}").json()
+    assert {p["name"]: p["claimed"] for p in public["participants"]}["Olga"] is True
+    assert "is_me" not in str(public) and "user_id" not in str(public)
+    taken = client.post(f"/api/secret-santa/{group['slug']}/claim", json={"participant_id": olga["id"]})
+    assert taken.status_code == 409
+
+    released = client.post(f"/api/secret-santa/groups/{group['id']}/participants/{olga['id']}/release", headers=headers)
+    person = next(p for p in released.json()["participants"] if p["name"] == "Olga")
+    assert person["is_me"] is False and person["claimed"] is False
+
+
+def test_organizer_index_must_be_in_the_list(client):
+    headers, _ = _auth(client)
+    for index in (3, -1):
+        response = client.post(
+            "/api/secret-santa/groups",
+            json={"name": "Família", "participants": ["Ana", "Bia", "Caio"], "organizer_index": index},
+            headers=headers,
+        )
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Escolha você entre as pessoas do grupo."
+
+
+def test_migration_017_upgrades_and_downgrades(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("WISHLY_DB", raising=False)
+    path = tmp_path / "santa17.db"
+    monkeypatch.setenv("QUERO_DB", str(path))
+    root = Path(__file__).resolve().parents[1]
+    cfg = Config(str(root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(root / "alembic"))
+
+    def columns():
+        with sqlite3.connect(path) as conn:
+            return [row[1] for row in conn.execute("PRAGMA table_info(santa_participants)")]
+
+    command.upgrade(cfg, "head")
+    assert "user_id" in columns()
+    command.downgrade(cfg, "016_secret_santa")
+    assert "user_id" not in columns()
+    command.upgrade(cfg, "head")
+    assert "user_id" in columns()

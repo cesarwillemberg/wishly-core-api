@@ -53,6 +53,8 @@ class OrganizerParticipant(BaseModel):
     claimed: bool
     viewed: bool
     has_wishlist: bool
+    # The organizer's own person in the group, tied to their account.
+    is_me: bool
 
 
 class OrganizerGroup(BaseModel):
@@ -103,6 +105,8 @@ class CreateGroupBody(BaseModel):
     participants: list[str] = []
     # (giver, receiver) positions in `participants`.
     exclusions: list[tuple[int, int]] = []
+    # Position in `participants` of the organizer, who takes part through their account.
+    organizer_index: int | None = None
 
 
 class UpdateGroupBody(BaseModel):
@@ -300,6 +304,7 @@ def organizer_group(group: SantaGroup) -> JsonObject:
                 "claimed": person["claimed_at"] is not None,
                 "viewed": drawn and person["viewed_version"] == group["draw_version"],
                 "has_wishlist": person["id"] in with_list,
+                "is_me": person["user_id"] is not None and person["user_id"] == group["owner_id"],
             }
             for person in people
         ],
@@ -372,6 +377,8 @@ def create_group(
         if not (0 <= giver < len(names) and 0 <= receiver < len(names)) or giver == receiver:
             raise HTTPException(400, "Revise as restrições: escolha duas pessoas diferentes do grupo.")
         pairs.append((giver, receiver))
+    if body.organizer_index is not None and not 0 <= body.organizer_index < len(names):
+        raise HTTPException(400, "Escolha você entre as pessoas do grupo.")
     avoid = body.avoid_reciprocal if body.avoid_reciprocal is not None else len(names) >= 4
     group = santa_db.create_group(
         user["id"],
@@ -386,6 +393,7 @@ def create_group(
         },
         names,
         pairs,
+        body.organizer_index,
     )
     return organizer_group(group)
 
