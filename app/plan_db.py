@@ -14,7 +14,8 @@ from uuid import uuid4
 from app.db import _count, connect, get_user, utc_now
 from app.rows import User
 
-PassKind = Literal["list", "santa"]
+# `event` publishes one custom event without Wishly Plus and keeps it editable.
+PassKind = Literal["list", "santa", "event"]
 
 
 class Usage(TypedDict):

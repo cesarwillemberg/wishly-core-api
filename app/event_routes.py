@@ -13,15 +13,15 @@ from pydantic import BaseModel
 
 from app.auth import current_user
 from app.events import events_for_user
-from app.rows import User
+from app.rows import EventKind, User
 
 router = APIRouter()
 
 
 class EventSummary(BaseModel):
     id: str
-    kind: Literal["secret_santa"]
-    # "Amigo secreto". For a custom event, `custom_label` may name it instead.
+    kind: EventKind
+    # "Amigo secreto", "Chá de bebê"... For "outro", `custom_label` names it instead.
     kind_label: str
     category: str | None
     custom_label: str | None

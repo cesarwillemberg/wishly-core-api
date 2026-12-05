@@ -222,6 +222,8 @@ class Notification(TypedDict):
     body: str
     item_id: str | None
     list_id: str | None
+    # A custom event the notice is about (migration 023).
+    event_id: str | None
     read: bool
     created_at: str
     deleted_at: str | None
@@ -285,12 +287,16 @@ class ScrapeReport(TypedDict):
     domains: list[DomainReport]
 
 
+# The custom event kinds (`app/event_kinds/`). Each one is also its own `category`, so the clients
+# can pick an icon from either column.
+CustomKind = Literal["cha_de_bebe", "aniversario", "vaquinha", "ajuda", "doacao", "outro"]
 # Kinds of event in the `events` table. A new kind adds a value here and an entry in
 # `app/events.py`; the table has no CHECK, so no migration is needed for that.
-EventKind = Literal["secret_santa"]
-# For the custom events that come later. A secret Santa has none.
-EventCategory = Literal["cha_de_bebe", "aniversario", "vaquinha", "ajuda", "doacao", "outro"]
+EventKind = Literal["secret_santa", "cha_de_bebe", "aniversario", "vaquinha", "ajuda", "doacao", "outro"]
+EventCategory = CustomKind
 EventRole = Literal["organizer", "participant"]
+EventPageStatus = Literal["draft", "published"]
+GuestAnswer = Literal["going", "maybe", "not_going"]
 
 
 class EventRow(TypedDict):
@@ -304,6 +310,54 @@ class EventRow(TypedDict):
     title: str
     starts_at: str | None
     delete_after: str
+    created_at: str
+    updated_at: str
+
+
+class EventPage(TypedDict):
+    """A custom event: the shared event columns plus its public page (`event_pages`).
+
+    `details` holds the kind's own columns (its table in `app/event_kinds/`), by field name.
+    """
+
+    id: str
+    kind: CustomKind
+    custom_label: str | None
+    owner_id: str
+    title: str
+    starts_at: str | None
+    delete_after: str
+    created_at: str
+    slug: str
+    status: EventPageStatus
+    published_at: str | None
+    closed_at: str | None
+    location: str | None
+    description: str | None
+    list_id: str | None
+    show_guests: bool
+    show_messages: bool
+    email_digest: bool
+    digest_sent_at: str | None
+    pix_key: str | None
+    pix_name: str | None
+    pix_city: str | None
+    updated_at: str
+    details: dict[str, str | int | None]
+
+
+class EventGuest(TypedDict):
+    """Someone who answered a custom event. `token_hash` never leaves the API."""
+
+    id: str
+    event_id: str
+    name: str
+    name_key: str
+    answer: GuestAnswer
+    message: str | None
+    message_at: str | None
+    token_hash: str | None
+    user_id: str | None
     created_at: str
     updated_at: str
 

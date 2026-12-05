@@ -38,7 +38,7 @@ class PlanUsage(BaseModel):
 
 
 class PlanPass(BaseModel):
-    kind: Literal["list", "santa"]
+    kind: Literal["list", "santa", "event"]
     target_id: str
     expires_at: str
 

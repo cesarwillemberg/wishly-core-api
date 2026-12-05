@@ -2100,15 +2100,23 @@ def editors_of_list(list_id: str) -> list[Editor]:
 
 
 def add_notification(
-    user_id: str, kind: str, title: str, body: str, *, item_id: str | None, list_id: str | None
+    user_id: str,
+    kind: str,
+    title: str,
+    body: str,
+    *,
+    item_id: str | None,
+    list_id: str | None,
+    event_id: str | None = None,
 ) -> None:
     with connect() as conn:
         conn.execute(
             """
-            INSERT INTO notifications (id, user_id, kind, title, body, item_id, list_id, read_at, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+            INSERT INTO notifications (
+              id, user_id, kind, title, body, item_id, list_id, event_id, read_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
             """,
-            (str(uuid4()), user_id, kind, title, body, item_id, list_id, utc_now()),
+            (str(uuid4()), user_id, kind, title, body, item_id, list_id, event_id, utc_now()),
         )
 
 
@@ -2120,6 +2128,7 @@ def _notification(row: Any) -> Notification:
         "body": row["body"],
         "item_id": row["item_id"],
         "list_id": row["list_id"],
+        "event_id": row["event_id"],
         "read": row["read_at"] is not None,
         "created_at": row["created_at"],
         "deleted_at": row["deleted_at"],

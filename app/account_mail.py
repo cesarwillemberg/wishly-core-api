@@ -296,8 +296,18 @@ def _write_outbox(directory: str, to: str, email: AccountEmail, kind: str) -> bo
     return True
 
 
-def send_account_email(to: str, email: AccountEmail, *, kind: str, user_id: str, idempotency_key: str) -> bool:
-    """Best effort. True only when Resend answered 2xx (or the outbox file was written)."""
+def send_account_email(
+    to: str,
+    email: AccountEmail,
+    *,
+    kind: str,
+    user_id: str,
+    idempotency_key: str,
+    headers: dict[str, str] | None = None,
+) -> bool:
+    """Best effort. True only when Resend answered 2xx (or the outbox file was written).
+
+    `headers` go into the message itself (List-Unsubscribe, for instance)."""
     credentials = _credentials()
     if credentials is None:
         outbox = (os.environ.get("WISHLY_MAIL_OUTBOX") or "").strip()
@@ -312,7 +322,14 @@ def send_account_email(to: str, email: AccountEmail, *, kind: str, user_id: str,
         response = httpx.post(
             "https://api.resend.com/emails",
             headers={"Authorization": f"Bearer {key}", "Idempotency-Key": idempotency_key},
-            json={"from": sender, "to": [to], "subject": email.subject, "html": email.html, "text": email.text},
+            json={
+                "from": sender,
+                "to": [to],
+                "subject": email.subject,
+                "html": email.html,
+                "text": email.text,
+                **({"headers": headers} if headers else {}),
+            },
             timeout=10,
         )
     except Exception as exc:

@@ -33,12 +33,17 @@ SIGNATURE_TOLERANCE = 300
 PlusKind = Literal["plus_monthly", "plus_yearly"]
 PLUS_KINDS: dict[str, PlusKind] = {"plus_monthly": "plus_monthly", "plus_yearly": "plus_yearly"}
 # One-off passes, and what each one frees.
-PASS_KINDS: dict[str, Literal["list", "santa"]] = {"pass_list": "list", "pass_santa": "santa"}
+PASS_KINDS: dict[str, Literal["list", "santa", "event"]] = {
+    "pass_list": "list",
+    "pass_santa": "santa",
+    "pass_event": "event",
+}
 _PRICE_ENV: dict[str, str] = {
     "plus_monthly": "STRIPE_PRICE_PLUS_MONTHLY",
     "plus_yearly": "STRIPE_PRICE_PLUS_YEARLY",
     "pass_list": "STRIPE_PRICE_PASS_LIST",
     "pass_santa": "STRIPE_PRICE_PASS_SANTA",
+    "pass_event": "STRIPE_PRICE_PASS_EVENT",
 }
 _PIX_SCHEDULE: dict[str, str] = {"plus_monthly": "monthly", "plus_yearly": "yearly"}
 # How a Checkout session may be paid. A missing method means card.
