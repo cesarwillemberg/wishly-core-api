@@ -15,12 +15,12 @@ from fastapi import HTTPException
 
 # Versions of the legal texts the person accepts. They live in wishly-web/lib/legal.ts too and must
 # change together: the sign-up is refused when the web sends an older one.
-TERMS_VERSION = "2026-12-04"
-PRIVACY_VERSION = "2026-12-04"
+TERMS_VERSION = "2026-12-05"
+PRIVACY_VERSION = "2026-12-05"
 # Versions still accepted while the web deploy that shows the new texts goes out after the API.
 # The account stores the version it was shown. Empty this once both deploys are done.
-PREVIOUS_TERMS_VERSIONS = frozenset({"2026-12-03"})
-PREVIOUS_PRIVACY_VERSIONS = frozenset({"2026-12-03"})
+PREVIOUS_TERMS_VERSIONS = frozenset({"2026-12-04"})
+PREVIOUS_PRIVACY_VERSIONS = frozenset({"2026-12-04"})
 
 
 def accepted_versions(terms: str | None, privacy: str | None) -> tuple[str, str] | None:
