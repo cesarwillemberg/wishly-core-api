@@ -234,8 +234,11 @@ class MeResponse(BaseModel):
     seen_previous_version: bool
     # Only after the draw: the person this participant gives a gift to.
     receiver: ReceiverInfo | None
-    # Came in through the Wishly session (the organizer taking part), not a personal link.
+    # Came in through the Wishly session, not a personal link.
     via_account: bool
+    # This person is the organizer, tied to their own account. They untie in the group panel
+    # ("Não sou eu"), never through `DELETE .../me/account`.
+    organizer: bool = False
 
 
 class WishBody(BaseModel):
@@ -697,6 +700,7 @@ def me_payload(group: SantaGroup, person: SantaParticipant) -> JsonObject:
         "seen_previous_version": drawn and 0 < person["viewed_version"] < version,
         # A person tied to an account has no token: they always come in through the session.
         "via_account": person["user_id"] is not None,
+        "organizer": person["user_id"] is not None and person["user_id"] == group["owner_id"],
         "receiver": receiver,
     }
 

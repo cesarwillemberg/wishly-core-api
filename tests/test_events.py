@@ -280,5 +280,7 @@ def test_removing_from_the_account_keeps_the_part_with_a_new_token(client):
         json={"participant_id": _person(group, "Ana")["id"]},
         headers=owner,
     )
+    assert client.get(f"/api/secret-santa/{slug}/me", headers=owner).json()["organizer"] is True
+    assert client.get(f"/api/secret-santa/{slug}/me", headers=guest).json()["organizer"] is False
     assert client.delete(url, headers=owner).status_code == 409
     assert owner_user["id"] != guest_user["id"]
