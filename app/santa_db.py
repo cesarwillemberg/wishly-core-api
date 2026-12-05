@@ -608,6 +608,68 @@ def set_account_participant(group_id: str, user_id: str, participant_id: str | N
         return cursor.rowcount > 0
 
 
+# No other person of the group is tied to this account. Kept in the same statement as the write,
+# so the unique index on (group_id, user_id) is the last line of defence, not the usual one.
+_NO_OTHER_TIE = """
+NOT EXISTS (SELECT 1 FROM santa_participants AS other WHERE other.group_id = ? AND other.user_id = ?)
+"""
+
+
+def claim_for_account(group_id: str, participant_id: str, user_id: str) -> bool:
+    """Like `claim`, but the name goes to the account and there is no token."""
+    with connect() as conn:
+        cursor = conn.execute(
+            f"""
+            UPDATE santa_participants SET claimed_at = ?, user_id = ?
+            WHERE id = ? AND group_id = ? AND claimed_at IS NULL AND {_NO_OTHER_TIE}
+            """,
+            (utc_now(), user_id, participant_id, group_id, group_id, user_id),
+        )
+        return cursor.rowcount > 0
+
+
+def join_for_account(group_id: str, name: str, user_id: str) -> str:
+    now = utc_now()
+    participant_id = str(uuid4())
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO santa_participants (id, group_id, name, name_key, claimed_at, user_id, viewed_version, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+            """,
+            (participant_id, group_id, name, name_key(name), now, user_id, now),
+        )
+    return participant_id
+
+
+def tie_token_to_account(group_id: str, participant_id: str, token_hash: str, user_id: str) -> bool:
+    """Trades the personal token for the account. False when the token changed meanwhile or the
+    account already has another person in the group."""
+    with connect() as conn:
+        cursor = conn.execute(
+            f"""
+            UPDATE santa_participants SET user_id = ?, token_hash = NULL
+            WHERE id = ? AND group_id = ? AND token_hash = ? AND user_id IS NULL AND {_NO_OTHER_TIE}
+            """,
+            (user_id, participant_id, group_id, token_hash, group_id, user_id),
+        )
+        return cursor.rowcount > 0
+
+
+def untie_to_token(participant_id: str, user_id: str, token_hash: str) -> bool:
+    """The account lets go of the person, who keeps their part through a new personal token. The
+    linked Wishly list belongs to the account, so it goes too."""
+    with connect() as conn:
+        cursor = conn.execute(
+            """
+            UPDATE santa_participants SET user_id = NULL, token_hash = ?, wishlist_list_id = NULL
+            WHERE id = ? AND user_id = ?
+            """,
+            (token_hash, participant_id, user_id),
+        )
+        return cursor.rowcount > 0
+
+
 def participant_by_account(group_id: str, user_id: str) -> SantaParticipant | None:
     with connect() as conn:
         row = conn.execute(

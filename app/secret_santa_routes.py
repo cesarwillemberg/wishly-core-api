@@ -171,10 +171,19 @@ class JoinBody(BaseModel):
 
 
 class ClaimResponse(BaseModel):
-    """`token` is shown only here. The API keeps only its SHA-256 digest."""
+    """`token` is shown only here. The API keeps only its SHA-256 digest. Null when the name was
+    tied to the signed-in account instead: that person comes in through the session."""
 
-    token: str
+    token: str | None
     participant_id: str
+
+
+class TieAccountBody(BaseModel):
+    """Sent through the signed-in BFF, which cannot forward custom headers, so the token is in the body."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    participant_token: str | None = None
 
 
 class Wish(BaseModel):
@@ -697,12 +706,32 @@ def view_group(slug: str) -> JsonObject:
     return public_view(public_group(slug))
 
 
+_ALREADY_IN = "Você já está neste grupo com a sua conta."
+
+
+def _refuse_second_person(group: SantaGroup, account: User) -> None:
+    if santa_db.participant_by_account(group["id"], account["id"]) is not None:
+        raise HTTPException(409, _ALREADY_IN)
+
+
 @router.post("/api/secret-santa/{slug}/claim", response_model=ClaimResponse)
-def claim_name(slug: str, body: ClaimBody, _: None = Depends(limit_santa_join)) -> JsonObject:
+def claim_name(
+    slug: str,
+    body: ClaimBody,
+    account: User | None = Depends(optional_account),
+    _: None = Depends(limit_santa_join),
+) -> JsonObject:
+    """With a session (the signed-in BFF, when the person ticks "Guardar na minha conta Wishly") the
+    name is tied to the account and there is no token. Without one, a personal token as before."""
     group = public_group(slug)
     person = santa_db.get_participant(group["id"], body.participant_id or "")
     if person is None:
         raise HTTPException(404, "Esse nome não está mais no grupo.")
+    if account is not None:
+        _refuse_second_person(group, account)
+        if not santa_db.claim_for_account(group["id"], person["id"], account["id"]):
+            raise HTTPException(409, "Alguém acabou de escolher esse nome.")
+        return {"token": None, "participant_id": person["id"]}
     token = secrets.token_urlsafe(24)
     if not santa_db.claim(group["id"], person["id"], token_digest(token)):
         raise HTTPException(409, "Alguém acabou de escolher esse nome.")
@@ -710,7 +739,12 @@ def claim_name(slug: str, body: ClaimBody, _: None = Depends(limit_santa_join)) 
 
 
 @router.post("/api/secret-santa/{slug}/join", status_code=201, response_model=ClaimResponse)
-def join_group(slug: str, body: JoinBody, _: None = Depends(limit_santa_join)) -> JsonObject:
+def join_group(
+    slug: str,
+    body: JoinBody,
+    account: User | None = Depends(optional_account),
+    _: None = Depends(limit_santa_join),
+) -> JsonObject:
     group = public_group(slug)
     name = rules.clean_participant_name(body.name)
     if group["status"] != "draft" or not group["allow_self_join"]:
@@ -720,9 +754,48 @@ def join_group(slug: str, body: JoinBody, _: None = Depends(limit_santa_join)) -
         raise HTTPException(409, "O grupo está cheio. Avise o organizador.")
     if santa_db.name_taken(group["id"], name):
         raise HTTPException(409, "Já tem alguém com esse nome. Toque nele na lista.")
+    if account is not None:
+        _refuse_second_person(group, account)
+        return {"token": None, "participant_id": santa_db.join_for_account(group["id"], name, account["id"])}
     token = secrets.token_urlsafe(24)
     participant_id = santa_db.join(group["id"], name, token_digest(token))
     return {"token": token, "participant_id": participant_id}
+
+
+@router.post("/api/secret-santa/{slug}/me/account", response_model=MeResponse)
+def tie_account(
+    slug: str, body: TieAccountBody, user: User = Depends(current_user), _: None = Depends(limit_santa_join)
+) -> JsonObject:
+    """ "Salvar na minha conta": trades the personal token of this browser for the account, so the
+    person opens their part signed in on any device. The token stops working."""
+    group = public_group(slug)
+    person = participant_for(group, body.participant_token)
+    tied = santa_db.participant_by_account(group["id"], user["id"])
+    if tied is not None and tied["id"] != person["id"]:
+        raise HTTPException(409, _ALREADY_IN)
+    if not santa_db.tie_token_to_account(
+        group["id"], person["id"], token_digest(body.participant_token or ""), user["id"]
+    ):
+        raise HTTPException(409, _ALREADY_IN)
+    updated = santa_db.get_participant(group["id"], person["id"])
+    assert updated is not None
+    return me_payload(group, updated)
+
+
+@router.delete("/api/secret-santa/{slug}/me/account", response_model=ClaimResponse)
+def untie_account(slug: str, user: User = Depends(current_user), _: None = Depends(limit_santa_join)) -> JsonObject:
+    """ "Remover da minha conta": the person gets a new personal token for this browser and keeps
+    their part (wishes, draw, e-mail). The linked Wishly list goes, since it belongs to the account."""
+    group = public_group(slug)
+    person = santa_db.participant_by_account(group["id"], user["id"])
+    if person is None:
+        raise HTTPException(404, "Você não está neste grupo pela sua conta.")
+    if group["owner_id"] == user["id"]:
+        raise HTTPException(409, "Você organiza este grupo. Use “Não sou eu” no painel do grupo.")
+    token = secrets.token_urlsafe(24)
+    if not santa_db.untie_to_token(person["id"], user["id"], token_digest(token)):
+        raise HTTPException(409, "Não foi possível agora. Atualize a página.")
+    return {"token": token, "participant_id": person["id"]}
 
 
 @router.get("/api/secret-santa/{slug}/me", response_model=MeResponse)
