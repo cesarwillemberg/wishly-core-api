@@ -25,6 +25,7 @@ from app.account_mail import (
     email_changed_notice_email,
     password_changed_email,
     password_reset_email,
+    plus_ending_email,
     signup_code_email,
 )
 from app.local_env import load_local_env
@@ -88,6 +89,7 @@ def _account_samples() -> dict[str, AccountEmail]:
             f"{WEB}/redefinir-senha#t=exemplo-de-token", name="Maria", web=WEB
         ),
         "account-password-changed": password_changed_email(name="Maria", web=WEB, when="03/12/2026 às 14:32"),
+        "account-plus-ending": plus_ending_email(name="Maria", until="10 de janeiro de 2028", web=WEB),
     }
 
 

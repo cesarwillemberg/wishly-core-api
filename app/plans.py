@@ -9,6 +9,7 @@ stop creating past the limits. Nothing of theirs ever becomes read-only.
 
 from __future__ import annotations
 
+import calendar
 import logging
 import os
 from collections.abc import Sequence
@@ -149,6 +150,19 @@ def plus_until_for(status: str | None, period_start: datetime | None, period_end
         grace = period_start + timedelta(days=PAST_DUE_GRACE_DAYS)
         return min(grace, period_end + timedelta(days=PLUS_GRACE_DAYS)) if period_end is not None else grace
     return None
+
+
+# Wishly Plus paid once by Pix: this many months, outside any Stripe subscription. While Plus comes only
+# from Pix the account's `plus_status` is `PIX_YEAR_STATUS`, which is not a live subscription.
+PIX_YEAR_MONTHS = 12
+PIX_YEAR_STATUS = "pix_year"
+
+
+def add_months(moment: datetime, months: int) -> datetime:
+    """The same day and time `months` later, or that month's last day (2028-02-29 + 12 is 2029-02-28)."""
+    total = moment.month - 1 + months
+    year, month = moment.year + total // 12, total % 12 + 1
+    return moment.replace(year=year, month=month, day=min(moment.day, calendar.monthrange(year, month)[1]))
 
 
 def within(limit: int | None, used: int) -> bool:

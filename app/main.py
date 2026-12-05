@@ -36,6 +36,7 @@ from app.account_routes import auth_payload, notify_password_changed, public_use
 from app.account_rules import clean_new_password
 from app import click_db
 from app.affiliate import buy_url
+from app import billing_routes
 from app.billing_routes import router as billing_router
 from app.plan_routes import (
     require_list_slot,
@@ -1241,7 +1242,13 @@ def check_prices(x_cron_secret: str | None = Header(default=None), limit: int = 
             checked += 1
         time.sleep(0.15)
     _deliver_price_emails(pending)
-    return {"checked": checked}
+    # A failure here never fails the price run, which already did its work.
+    reminders = 0
+    try:
+        reminders = billing_routes.remind_pix_years()
+    except Exception:
+        logger.exception("pix reminders failed")
+    return {"checked": checked, "plus_reminders": reminders}
 
 
 @app.get("/api/items/{item_id}/prices")

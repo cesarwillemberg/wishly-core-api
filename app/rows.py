@@ -253,6 +253,17 @@ class PriceAlertSent(TypedDict):
     sent_at: str
 
 
+class PixReminder(TypedDict):
+    """A Pix year that ends soon and has not been reminded yet, with who to e-mail."""
+
+    id: str
+    user_id: str
+    email: str
+    display_name: str | None
+    full_name: str | None
+    expires_at: str
+
+
 class DomainReport(TypedDict):
     domain: str
     total: int
