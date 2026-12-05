@@ -1,0 +1,29 @@
+# Custom events, once a day: the summary e-mail of new answers to each organizer who left it on, then
+# deleting events past their deletion date (drafts after 30 days, published ones 180 days after the
+# date or a year without one). 07:00 UTC is 04:00 in Brasília. The API already hides expired events,
+# so a late run only delays the e-mail and removing the rows.
+name: Events daily
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  daily:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Summary e-mails and cleanup
+        env:
+          WISHLY_CRON_SECRET: ${{ secrets.WISHLY_CRON_SECRET }}
+        run: |
+          if [ -z "$WISHLY_CRON_SECRET" ]; then
+            echo "WISHLY_CRON_SECRET is not set; skipping."
+            exit 0
+          fi
+          base="https://lista-desejos-backend.onrender.com"
+          curl --fail --silent --show-error --max-time 240 -X POST \
+            -H "X-Cron-Secret: $WISHLY_CRON_SECRET" "$base/api/cron/event-digest"
+          curl --fail --silent --show-error --max-time 120 -X POST \
+            -H "X-Cron-Secret: $WISHLY_CRON_SECRET" "$base/api/cron/events-cleanup"

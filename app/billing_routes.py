@@ -10,17 +10,30 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, Literal
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 
-from app import account_mail, account_rules, billing, billing_db, db, plan_db, plans, santa_db, santa_mail
+from app import (
+    account_mail,
+    account_rules,
+    billing,
+    billing_db,
+    custom_event_plans,
+    custom_events_db,
+    db,
+    plan_db,
+    plans,
+    santa_db,
+    santa_mail,
+)
 from app.account_routes import web_base
 from app.auth import current_user
 from app.limit import limit_billing
+from app.plan_db import PassKind
 from app.plan_routes import PlanResponse, plan_payload
 from app.rows import User
 
@@ -138,11 +151,14 @@ def offers(_user: User = Depends(current_user)) -> JsonObject:
     return {"available": available, "offers": found}
 
 
-def _pass_target(kind: Literal["list", "santa"], target_id: str, user: User) -> str:
-    """The list or group the pass is for: it must be the account's own and still there."""
+def _pass_target(kind: PassKind, target_id: str, user: User) -> str:
+    """The list, group or custom event the pass is for: it must be the account's own and still there."""
     if kind == "list":
         if db.get_owned_list(target_id, user["id"]) is None:
             raise HTTPException(404, "Lista não encontrada.")
+    elif kind == "event":
+        if custom_events_db.page_for_owner(target_id, user["id"]) is None:
+            raise HTTPException(404, "Evento não encontrado.")
     elif santa_db.group_for_owner(target_id, user["id"]) is None:
         raise HTTPException(404, "Grupo não encontrado.")
     if plan_db.has_pass(kind, target_id):
@@ -150,11 +166,14 @@ def _pass_target(kind: Literal["list", "santa"], target_id: str, user: User) -> 
     return target_id
 
 
-def _pass_back(kind: Literal["list", "santa"], target_id: str, back: str | None) -> str:
-    """The page a pass returns to when cancelled: the plans page when asked, else the list or group."""
+_PASS_PAGES: dict[PassKind, str] = {"list": "/list/", "santa": "/amigo-secreto/", "event": "/eventos/"}
+
+
+def _pass_back(kind: PassKind, target_id: str, back: str | None) -> str:
+    """The page a pass returns to when cancelled: the plans page when asked, else the list, group or event."""
     if (back or "").strip().lower() == "plano":
         return "/plano"
-    return f"/list/{target_id}" if kind == "list" else f"/amigo-secreto/{target_id}"
+    return f"{_PASS_PAGES[kind]}{target_id}"
 
 
 def _trial_end(user: User) -> int | None:
@@ -389,6 +408,11 @@ def grant_pass(session: dict[str, Any]) -> bool:
         return False
     if pass_kind == "list":
         expires = (datetime.now(timezone.utc) + timedelta(days=PASS_DAYS)).isoformat()
+    elif pass_kind == "event":
+        page = custom_events_db.page_for_owner(target, user_id)
+        # Paid: the event is published and lasts as long as the page does. One deleted before the
+        # payment settled keeps the record, already over.
+        expires = custom_event_plans.publish(page) if page else db.utc_now()
     else:
         group = santa_db.group_for_owner(target, user_id)
         # A group deleted before the payment settled keeps the record, already over.

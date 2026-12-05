@@ -42,9 +42,12 @@ class EventKindSpec:
 
 
 def _registry() -> dict[EventKind, EventKindSpec]:
-    from app import santa_events
+    from app import custom_events, santa_events
 
-    return {"secret_santa": santa_events.SPEC}
+    registry: dict[EventKind, EventKindSpec] = {"secret_santa": santa_events.SPEC}
+    for kind, spec in custom_events.SPECS.items():
+        registry[kind] = spec
+    return registry
 
 
 EVENT_KINDS: dict[EventKind, EventKindSpec] = _registry()

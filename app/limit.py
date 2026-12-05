@@ -109,6 +109,9 @@ santa_email_limiter = RateLimiter(_limit_from_env("WISHLY_SANTA_EMAIL_RATE", 5))
 billing_limiter = RateLimiter(_limit_from_env("WISHLY_BILLING_RATE", 10))
 # Counting clicks on product links: generous, it only keeps a script from filling the table.
 click_limiter = RateLimiter(_limit_from_env("WISHLY_CLICK_RATE", 60))
+# Custom events: creating them, and answering, leaving a message or reserving on a public page.
+event_create_limiter = RateLimiter(_limit_from_env("WISHLY_EVENT_CREATE_RATE", 10))
+event_guest_limiter = RateLimiter(_limit_from_env("WISHLY_EVENT_GUEST_RATE", 30))
 
 
 def _forwarded_client(request: Request) -> tuple[str | None, str]:
@@ -202,3 +205,15 @@ def limit_billing(request: Request) -> None:
 
 def limit_click(request: Request) -> None:
     _enforce(click_limiter, request, "click", "Muitos cliques seguidos. Espere um minuto e tente de novo.")
+
+
+def limit_event_create(request: Request) -> None:
+    _enforce(
+        event_create_limiter, request, "event-create", "Muitos eventos seguidos. Espere um minuto e tente de novo."
+    )
+
+
+def limit_event_guest(request: Request) -> None:
+    _enforce(
+        event_guest_limiter, request, "event-guest", "Muitas tentativas seguidas. Espere um minuto e tente de novo."
+    )

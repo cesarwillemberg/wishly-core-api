@@ -4,6 +4,7 @@ Photo links name the item, a short hash of the photo address it was made for (`v
 both (`sig`). They open only that photo of that item: a new photo or a deleted item ends them.
 
 Unsubscribe links name the account (`u`) and carry an HMAC of it. They only turn price e-mails off.
+Event summary links name one custom event (`e`) and only turn that event's daily summary off.
 
 Each kind has its own key derived from JWT_SECRET, so no new variable is needed and one kind of
 signature never opens the other.
@@ -20,6 +21,7 @@ from .auth import jwt_secret
 
 _IMAGE_PURPOSE = b"wishly-email-image-v1"
 _UNSUBSCRIBE_PURPOSE = b"wishly-email-unsubscribe-v1"
+_EVENT_DIGEST_PURPOSE = b"wishly-event-digest-unsubscribe-v1"
 
 
 def _key(purpose: bytes) -> bytes:
@@ -74,3 +76,22 @@ def valid_unsubscribe_link(user_id: str, signature: str) -> bool:
     if not user_id or not signature:
         return False
     return hmac.compare_digest(signature.encode(), unsubscribe_signature(user_id).encode())
+
+
+def event_digest_signature(event_id: str) -> str:
+    return hmac.new(_key(_EVENT_DIGEST_PURPOSE), event_id.encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def event_digest_unsubscribe_url(event_id: str, *, base: str | None = None) -> str | None:
+    """One-click address that turns off the daily summary of one custom event."""
+    origin = base or short_base()
+    if not origin:
+        return None
+    query = urlencode({"e": event_id, "sig": event_digest_signature(event_id)})
+    return f"{origin}/api/email/event-digest/unsubscribe?{query}"
+
+
+def valid_event_digest_link(event_id: str, signature: str) -> bool:
+    if not event_id or not signature:
+        return False
+    return hmac.compare_digest(signature.encode(), event_digest_signature(event_id).encode())

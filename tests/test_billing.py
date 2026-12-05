@@ -73,7 +73,7 @@ class FakeStripe:
             return httpx.Response(200, json={"id": "cus_123"})
         if path.startswith("/prices/"):
             price = path.rsplit("/", 1)[1]
-            amount = {"price_m": 1190, "price_y": 9190, "price_pl": 3190, "price_ps": 1690}.get(price)
+            amount = {"price_m": 1190, "price_y": 9190, "price_pl": 3190, "price_ps": 1690, "price_pe": 1500}.get(price)
             interval = {"price_m": "month", "price_y": "year"}.get(price)
             answer = {"id": price, "unit_amount": amount, "currency": "brl", "recurring": {"interval": interval}}
             if self.with_product:

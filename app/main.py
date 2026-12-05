@@ -51,6 +51,9 @@ from app.santa_links import valid_santa_image
 from app.santa_rules import valid_slug
 from app.secret_santa_routes import router as santa_router
 from app.event_routes import router as event_router
+from app import custom_events_db
+from app.custom_event_routes import router as custom_event_router
+from app.event_page_routes import public_page as event_public_page, router as event_page_router
 from app.auth import current_user, hash_password, jwt_secret, remembered, verify_password
 from app.extractor import (
     NOT_FOUND_MESSAGE,
@@ -63,7 +66,13 @@ from app.extractor import (
     is_block_title,
     store_name,
 )
-from app.email_links import email_image_url, unsubscribe_url, valid_image_link, valid_unsubscribe_link
+from app.email_links import (
+    email_image_url,
+    unsubscribe_url,
+    valid_event_digest_link,
+    valid_image_link,
+    valid_unsubscribe_link,
+)
 from app.fetch import ensure_public_url, fetch_image
 from app.limit import limit_account, limit_click, limit_invite, limit_scrape
 from app.mail import DropNotice, RenderedEmail, render_price_email
@@ -1084,6 +1093,8 @@ app.include_router(plan_router)
 app.include_router(billing_router)
 app.include_router(santa_router)
 app.include_router(event_router)
+app.include_router(custom_event_router)
+app.include_router(event_page_router)
 
 
 @app.middleware("http")
@@ -2267,6 +2278,16 @@ def santa_item_image(slug: str, item_id: str, v: str = "", sig: str = "") -> Res
         raise HTTPException(404, "Imagem indisponível.") from exc
 
 
+@app.get("/api/event-pages/{slug}/items/{item_id}/image")
+def event_item_image(slug: str, item_id: str) -> Response:
+    # A photo of the list linked to a published custom event. The slug is the link anyone with the
+    # page has, like a share token; the item must still be on that list.
+    item = custom_events_db.item_on_page(event_public_page(slug), item_id)
+    if item is None:
+        raise HTTPException(404, "Imagem indisponível.")
+    return _image_response(item)
+
+
 @app.get("/api/email/items/{item_id}/image", include_in_schema=False)
 def email_item_image(item_id: str, v: str = "", sig: str = "") -> Response:
     # The photo in a price e-mail: no session, only a link signed for this item and this photo.
@@ -2342,6 +2363,40 @@ def email_unsubscribe(u: str = "", sig: str = "") -> Response:
         "Pronto",
         "<p>Você não vai mais receber alertas de preço por e-mail. Os avisos no sino do Wishly continuam. "
         "Para voltar a receber, ligue os alertas em Configurações.</p>",
+    )
+
+
+def _event_digest_unavailable() -> Response:
+    return _unsubscribe_page(
+        "Link indisponível",
+        "<p>Esse link não está mais disponível. Você pode desligar o resumo no painel do evento.</p>",
+        status_code=404,
+    )
+
+
+@app.get("/api/email/event-digest/unsubscribe", include_in_schema=False)
+def event_digest_unsubscribe_page(e: str = "", sig: str = "") -> Response:
+    # Opening the link changes nothing (mail scanners open every link); the button posts.
+    if not valid_event_digest_link(e, sig) or not custom_events_db.event_exists(e):
+        return _event_digest_unavailable()
+    action = html.escape(f"/api/email/event-digest/unsubscribe?{urlencode({'e': e, 'sig': sig})}", quote=True)
+    return _unsubscribe_page(
+        "Parar o resumo deste evento",
+        "<p>Você vai deixar de receber o resumo diário das respostas deste evento. "
+        "Os avisos no sino do Wishly continuam.</p>"
+        f'<form method="post" action="{action}"><button type="submit">Parar os e-mails</button></form>',
+    )
+
+
+@app.post("/api/email/event-digest/unsubscribe", include_in_schema=False)
+def event_digest_unsubscribe(e: str = "", sig: str = "") -> Response:
+    # RFC 8058 one-click: no session, the signed link only turns this event's summary off.
+    if not valid_event_digest_link(e, sig) or not custom_events_db.set_email_digest(e, False):
+        return _event_digest_unavailable()
+    return _unsubscribe_page(
+        "Pronto",
+        "<p>Você não vai mais receber o resumo deste evento por e-mail. Os avisos no sino do Wishly continuam. "
+        "Para voltar a receber, ligue “Receber resumo diário por e-mail” no evento.</p>",
     )
 
 
