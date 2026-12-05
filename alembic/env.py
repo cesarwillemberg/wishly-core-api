@@ -2,8 +2,13 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 from app.db import sqlalchemy_url
+from app.local_env import load_local_env
 
 config = context.config
+# Only the `alembic` command line reads .env. The startup migration (app.db.migrate) runs this file
+# inside the API process, where cmd_opts is None, so tests and Render never pick up a local .env.
+if config.cmd_opts is not None:
+    load_local_env()
 config.set_main_option("sqlalchemy.url", sqlalchemy_url())
 
 

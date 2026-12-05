@@ -8,5 +8,11 @@ data/*.db
 data/*.db-*
 data/*.json
 data/email-preview/
+data/outbox/
 *.egg-info/
 .DS_Store
+
+# Local environment. Only the example with empty values goes to git.
+.env
+.env.*
+!.env.example

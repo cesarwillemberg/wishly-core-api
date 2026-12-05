@@ -12,6 +12,7 @@ with the site in both themes. The data is made up; nothing reads the database.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 from urllib.parse import quote
@@ -26,11 +27,14 @@ from app.account_mail import (
     password_reset_email,
     signup_code_email,
 )
+from app.local_env import load_local_env
 from app.mail import DropNotice, RenderedEmail, render_price_email
 from app.price_alerts import PriceDrop
 
+# --send reads RESEND_API_KEY and WISHLY_EMAIL_FROM, so the local .env counts here too.
+load_local_env()
 OUT = Path(__file__).resolve().parents[1] / "data" / "email-preview"
-WEB = "https://wishly-web-sigma.vercel.app"
+WEB = (os.environ.get("PUBLIC_WEB_BASE") or "https://wishly-web-sigma.vercel.app").rstrip("/")
 _PLACEHOLDER = (
     '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400" viewBox="0 0 400 400">'
     '<rect width="400" height="400" rx="24" fill="#e4dcd0"/>'

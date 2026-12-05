@@ -10,15 +10,13 @@ Python 3.11 or newer.
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+cp .env.example .env        # PowerShell: Copy-Item .env.example .env
 python -m app
 ```
 
-The API listens on `http://127.0.0.1:47231`. Set a JWT secret before starting (at least 16 characters):
+The API listens on `http://127.0.0.1:47231`. Fill at least `JWT_SECRET` (16+ characters) and `WISHLY_PII_KEY` (32+ characters) in `.env` before starting.
 
-```bash
-export JWT_SECRET=dev-only-change-me-please
-export WISHLY_PII_KEY=dev-only-change-me-please-32-chars-min
-```
+Configuration lives in `.env`, which git ignores; `.env.example` lists every variable with empty values and is the only one committed. `python -m app`, the `alembic` command and `scripts/preview_email.py` read `.env` (`app/local_env.py`): a variable already in the environment (Render, your shell) always wins, and an empty line keeps the default below. `pytest`, `uvicorn app.main:app` and the migration that runs on startup never read it, so a `DATABASE_URL` in `.env` cannot reach the tests. `tests/test_local_env.py` fails when the code reads a variable that `.env.example` does not list, or when the example carries a value.
 
 | Variable | Default | |
 | --- | --- | --- |
@@ -29,7 +27,7 @@ export WISHLY_PII_KEY=dev-only-change-me-please-32-chars-min
 | `DATABASE_URL` | unset | Postgres URL (`postgres://` or `postgresql://`). When set, SQLite is not used |
 | `JWT_SECRET` | required | Signs login tokens. At least 16 characters. On Render, `render.yaml` generates it |
 | `PUBLIC_SHORT_BASE` | the request host | Origin of short links and of the photo links in price e-mails, no trailing slash. Production: `https://lista-desejos-backend.onrender.com`. Unset, price e-mails go without photos |
-| `PUBLIC_WEB_BASE` | the GitHub Pages URL | Where `/s/{code}` sends the browser. Default `https://cesarwillemberg.github.io/wishly-mobile` |
+| `PUBLIC_WEB_BASE` | `https://wishly-web-sigma.vercel.app` | The web site that `/s/{code}`, invites and e-mail links open. Locally, `http://localhost:3000` |
 | `ANDROID_PACKAGE` | `com.wishly.app` | Package name inside `/.well-known/assetlinks.json` |
 | `ANDROID_SHA256_FINGERPRINTS` | placeholder | Comma-separated signing cert fingerprints. Until you set this, the file contains `REPLACE_WITH_SHA256_FINGERPRINT` |
 | `IOS_APP_ID` | `TEAMID.com.wishly.app` | Apple team id plus bundle id for `apple-app-site-association`. Replace `TEAMID` |
