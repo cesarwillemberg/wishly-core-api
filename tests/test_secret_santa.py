@@ -145,7 +145,7 @@ def test_expired_group_is_gone(client):
     headers, _ = _auth(client)
     group = _create(client, headers)
     past = _iso(datetime.now(timezone.utc) - timedelta(minutes=1))
-    _db_execute("UPDATE santa_groups SET delete_after = ? WHERE id = ?", (past, group["id"]))
+    _db_execute("UPDATE events SET delete_after = ? WHERE id = ?", (past, group["id"]))
     response = client.get(f"/api/secret-santa/groups/{group['id']}", headers=headers)
     assert response.status_code == 404
     assert response.json()["detail"] == "Grupo não encontrado."
@@ -193,6 +193,121 @@ def test_migration_016_upgrades_and_downgrades(tmp_path, monkeypatch):
     assert not santa_tables & tables()
     command.upgrade(cfg, "head")
     assert santa_tables <= tables()
+
+
+def test_migration_021_moves_groups_into_events_and_keeps_everything_inside(tmp_path, monkeypatch):
+    """The SQLite batch step rebuilds `santa_groups`; no participant, wish or pair may go with it."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("WISHLY_DB", raising=False)
+    path = tmp_path / "events.db"
+    monkeypatch.setenv("QUERO_DB", str(path))
+    root = Path(__file__).resolve().parents[1]
+    cfg = Config(str(root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(root / "alembic"))
+    command.upgrade(cfg, "020_outbound_clicks")
+
+    now = "2026-12-01T10:00:00+00:00"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO users (id, email, password_hash, created_at) VALUES ('u1', 'ana@example.com', 'x', ?)", (now,)
+        )
+        conn.execute(
+            """
+            INSERT INTO santa_groups (id, owner_id, slug, name, event_at, status, draw_version, delete_after,
+                                      created_at, updated_at)
+            VALUES ('g1', 'u1', 'AbCdEfGh2345', 'Natal', '2026-12-24T20:00:00+00:00', 'drawn', 1,
+                    '2027-02-22T20:00:00+00:00', ?, ?)
+            """,
+            (now, now),
+        )
+        for person in ("p1", "p2", "p3"):
+            conn.execute(
+                "INSERT INTO santa_participants (id, group_id, name, name_key, created_at) VALUES (?, 'g1', ?, ?, ?)",
+                (person, person, person, now),
+            )
+        conn.execute("INSERT INTO santa_exclusions (group_id, giver_id, receiver_id) VALUES ('g1', 'p1', 'p2')")
+        for giver, receiver in (("p1", "p3"), ("p3", "p2"), ("p2", "p1")):
+            conn.execute(
+                "INSERT INTO santa_assignments (group_id, draw_version, giver_id, receiver_id) VALUES ('g1', 1, ?, ?)",
+                (giver, receiver),
+            )
+        conn.execute(
+            "INSERT INTO santa_wishes (id, participant_id, title, created_at) VALUES ('w1', 'p1', 'Livro', ?)", (now,)
+        )
+
+    def counts():
+        with sqlite3.connect(path) as conn:
+            return {
+                table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                for table in (
+                    "santa_groups",
+                    "santa_participants",
+                    "santa_exclusions",
+                    "santa_assignments",
+                    "santa_wishes",
+                )
+            }
+
+    before = counts()
+    command.upgrade(cfg, "head")
+    assert counts() == before
+    with sqlite3.connect(path) as conn:
+        conn.row_factory = sqlite3.Row
+        event = dict(conn.execute("SELECT * FROM events").fetchone())
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(santa_groups)")}
+        foreign = conn.execute("PRAGMA foreign_key_list(santa_groups)").fetchall()
+    assert event == {
+        "id": "g1",
+        "kind": "secret_santa",
+        "category": None,
+        "custom_label": None,
+        "owner_id": "u1",
+        "title": "Natal",
+        "starts_at": "2026-12-24T20:00:00+00:00",
+        "delete_after": "2027-02-22T20:00:00+00:00",
+        "created_at": now,
+        "updated_at": now,
+    }
+    assert not columns & {"owner_id", "name", "event_at", "delete_after", "created_at"}
+    assert [(row["table"], row["from"], row["on_delete"]) for row in foreign] == [("events", "id", "CASCADE")]
+
+    command.downgrade(cfg, "020_outbound_clicks")
+    assert counts() == before
+    with sqlite3.connect(path) as conn:
+        conn.row_factory = sqlite3.Row
+        group = dict(
+            conn.execute("SELECT owner_id, name, event_at, delete_after, created_at FROM santa_groups").fetchone()
+        )
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert group == {
+        "owner_id": "u1",
+        "name": "Natal",
+        "event_at": "2026-12-24T20:00:00+00:00",
+        "delete_after": "2027-02-22T20:00:00+00:00",
+        "created_at": now,
+    }
+    assert "events" not in tables
+
+
+def test_deleting_a_group_or_its_owner_takes_the_event_and_everything_in_it(client):
+    from app import db
+
+    headers, _ = _auth(client)
+    group = _create(client, headers)
+    with db.connect() as conn:
+        assert conn.execute("SELECT kind FROM events WHERE id = ?", (group["id"],)).fetchone()["kind"] == "secret_santa"
+    assert client.delete(f"/api/secret-santa/groups/{group['id']}", headers=headers).status_code == 204
+    with db.connect() as conn:
+        for table, column in (("events", "id"), ("santa_groups", "id"), ("santa_participants", "group_id")):
+            assert (
+                conn.execute(f"SELECT COUNT(*) AS n FROM {table} WHERE {column} = ?", (group["id"],)).fetchone()["n"]
+                == 0
+            )
 
 
 # --- Editing ---
@@ -563,7 +678,7 @@ def test_viewed_needs_a_draw_and_expired_group_is_gone(client):
     early = client.post(f"/api/secret-santa/{group['slug']}/me/viewed", headers={"X-Participant-Token": token})
     assert early.status_code == 409
     past = _iso(datetime.now(timezone.utc) - timedelta(minutes=1))
-    _db_execute("UPDATE santa_groups SET delete_after = ? WHERE id = ?", (past, group["id"]))
+    _db_execute("UPDATE events SET delete_after = ? WHERE id = ?", (past, group["id"]))
     assert client.get(f"/api/secret-santa/{group['slug']}").status_code == 404
     assert _me(client, group["slug"], token).status_code == 404
 
@@ -930,7 +1045,7 @@ def test_cleanup_deletes_only_expired_groups(client, monkeypatch):
     )
     _draw(client, headers, old)
     past = _iso(datetime.now(timezone.utc) - timedelta(days=1))
-    _db_execute("UPDATE santa_groups SET delete_after = ? WHERE id = ?", (past, old["id"]))
+    _db_execute("UPDATE events SET delete_after = ? WHERE id = ?", (past, old["id"]))
 
     url = "/api/cron/santa-cleanup"
     monkeypatch.delenv("WISHLY_CRON_SECRET", raising=False)

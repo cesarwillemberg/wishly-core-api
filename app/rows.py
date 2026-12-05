@@ -274,11 +274,38 @@ class ScrapeReport(TypedDict):
     domains: list[DomainReport]
 
 
+# Kinds of event in the `events` table. A new kind adds a value here and an entry in
+# `app/events.py`; the table has no CHECK, so no migration is needed for that.
+EventKind = Literal["secret_santa"]
+# For the custom events that come later. A secret Santa has none.
+EventCategory = Literal["cha_de_bebe", "aniversario", "vaquinha", "ajuda", "doacao", "outro"]
+EventRole = Literal["organizer", "participant"]
+
+
+class EventRow(TypedDict):
+    """What every kind of event shares. Its kind's own table carries the rest under the same `id`."""
+
+    id: str
+    kind: str
+    category: str | None
+    custom_label: str | None
+    owner_id: str
+    title: str
+    starts_at: str | None
+    delete_after: str
+    created_at: str
+    updated_at: str
+
+
 SantaStatus = Literal["draft", "drawn"]
 
 
 class SantaGroup(TypedDict):
-    """A secret Santa group. Only its organizer (`owner_id`) manages it."""
+    """A secret Santa group. Only its organizer (`owner_id`) manages it.
+
+    `owner_id`, `name`, `event_at`, `delete_after` and `created_at` live in `events` (`title`,
+    `starts_at`); `app/santa_db.py` joins them back under these names.
+    """
 
     id: str
     owner_id: str
