@@ -49,6 +49,7 @@ from app import santa_db
 from app.santa_links import valid_santa_image
 from app.santa_rules import valid_slug
 from app.secret_santa_routes import router as santa_router
+from app.event_routes import router as event_router
 from app.auth import current_user, hash_password, jwt_secret, remembered, verify_password
 from app.extractor import (
     NOT_FOUND_MESSAGE,
@@ -1081,6 +1082,7 @@ app.include_router(account_router)
 app.include_router(plan_router)
 app.include_router(billing_router)
 app.include_router(santa_router)
+app.include_router(event_router)
 
 
 @app.middleware("http")
