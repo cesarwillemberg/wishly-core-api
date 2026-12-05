@@ -17,6 +17,7 @@ import os
 import threading
 import time
 from collections.abc import Mapping, Sequence
+from datetime import timedelta
 from typing import Any, Literal
 
 import httpx
@@ -40,6 +41,15 @@ _PRICE_ENV: dict[str, str] = {
     "pass_santa": "STRIPE_PRICE_PASS_SANTA",
 }
 _PIX_SCHEDULE: dict[str, str] = {"plus_monthly": "monthly", "plus_yearly": "yearly"}
+# How a Checkout session may be paid. A missing method means card.
+PaymentMethod = Literal["card", "pix"]
+PAYMENT_METHODS: dict[str, PaymentMethod] = {"card": "card", "pix": "pix"}
+# A Pix code expires after one hour (Stripe allows 10 s to 14 days; its default is one day).
+PIX_EXPIRES_SECONDS = 3600
+# The range Stripe accepts for `subscription_data[trial_end]`: at least 48 hours ahead (one more
+# hour of margin) and at most two years.
+TRIAL_MIN = timedelta(hours=49)
+TRIAL_MAX = timedelta(days=730)
 
 JsonObject = dict[str, Any]
 
@@ -47,10 +57,35 @@ JsonObject = dict[str, Any]
 class StripeError(Exception):
     """Stripe refused or could not be reached. `message` is Stripe's, for the logs only."""
 
-    def __init__(self, status: int, message: str, code: str | None = None) -> None:
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        code: str | None = None,
+        *,
+        error_type: str | None = None,
+        param: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.status = status
         self.code = code
+        self.error_type = error_type
+        self.param = param
+
+
+_PIX_REFUSAL_CODES = frozenset({"payment_method_unactivated", "payment_method_unsupported_type"})
+
+
+def pix_refused(exc: StripeError) -> bool:
+    """Whether Stripe refused a Pix-only session because the account cannot take Pix there.
+
+    A 400 `invalid_request_error` on `payment_method_types`, or with a code saying the method is
+    not activated or not supported. The shape is assumed from Stripe's error codes and was not yet
+    seen against a real account. Callers ask only for Pix sessions; a card refusal is never this.
+    """
+    if exc.status != 400 or exc.error_type != "invalid_request_error":
+        return False
+    return (exc.param or "").startswith("payment_method_types") or exc.code in _PIX_REFUSAL_CODES
 
 
 class InvalidSignature(Exception):
@@ -78,7 +113,7 @@ def price_id(kind: str) -> str | None:
 def pix_automatico() -> bool:
     """Whether subscriptions offer Pix Automático. Off by default: Stripe accounts based in Brazil
     take Pix only for one-off payments (support.stripe.com, "How to enable Pix as a payment method
-    in Brazil?"). Passes always offer Pix."""
+    in Brazil?"). One-off payments take the method the person chose (see `create_payment_checkout`)."""
     return (os.environ.get("STRIPE_PIX_AUTOMATICO") or "").strip() == "1"
 
 
@@ -108,6 +143,11 @@ def _encode_value(name: str, value: Any) -> list[tuple[str, str]]:
     if isinstance(value, bool):
         return [(name, "true" if value else "false")]
     return [(name, str(value))]
+
+
+def _text(value: object) -> str | None:
+    """A field of Stripe's error, kept only when it is a string."""
+    return value if isinstance(value, str) else None
 
 
 # Tests set this to an httpx.MockTransport.
@@ -141,16 +181,20 @@ def request(
     if response.status_code >= 400:
         error = data.get("error") if isinstance(data, dict) else None
         error = error if isinstance(error, dict) else {}
-        # Only the type and code reach the logs; the message can repeat what was sent.
+        error_type, code, param = (_text(error.get(field)) for field in ("type", "code", "param"))
+        # Only the type, code and param (a field name) reach the logs; the message can repeat what was sent.
         logger.warning(
-            "stripe %s %s refused: status=%s type=%s code=%s",
+            "stripe %s %s refused: status=%s type=%s code=%s param=%s",
             method,
             path,
             response.status_code,
-            error.get("type"),
-            error.get("code"),
+            error_type,
+            code,
+            param,
         )
-        raise StripeError(response.status_code, str(error.get("message") or ""), error.get("code"))
+        raise StripeError(
+            response.status_code, str(error.get("message") or ""), code, error_type=error_type, param=param
+        )
     return data if isinstance(data, dict) else {}
 
 
@@ -204,9 +248,17 @@ def create_subscription_checkout(
     user_id: str,
     success_url: str,
     cancel_url: str,
+    trial_end: int | None = None,
 ) -> JsonObject:
-    """A hosted Checkout page for Wishly Plus, by card, and by Pix Automático where the account has it."""
+    """A hosted Checkout page for Wishly Plus, by card, and by Pix Automático where the account has it.
+
+    `trial_end` (Unix seconds) delays the first charge until a paid Pix year ends; without it the
+    body is the same as before Pix years existed.
+    """
     automatico = pix_automatico()
+    subscription_data: JsonObject = {"metadata": {"user_id": user_id, "kind": kind}}
+    if trial_end is not None:
+        subscription_data["trial_end"] = trial_end
     return request(
         "POST",
         "/checkout/sessions",
@@ -232,7 +284,7 @@ def create_subscription_checkout(
                 else None
             ),
             "metadata": {"user_id": user_id, "kind": kind},
-            "subscription_data": {"metadata": {"user_id": user_id, "kind": kind}},
+            "subscription_data": subscription_data,
             "locale": "pt-BR",
             "success_url": success_url,
             "cancel_url": cancel_url,
@@ -240,17 +292,45 @@ def create_subscription_checkout(
     )
 
 
+def pix_year_line_item(price: Mapping[str, Any]) -> JsonObject:
+    """The Checkout line for one Plus year paid by Pix: the yearly price's amount, currency and
+    product as `price_data`, because a recurring price cannot be sold in `mode=payment`.
+
+    Raises `StripeError` (502) when the price names no product, so the route answers `STRIPE_DOWN`.
+    """
+    product = price.get("product")
+    if not isinstance(product, str) or not product:
+        logger.warning("stripe price plus_yearly has no product")
+        raise StripeError(502, "price without product")
+    currency = price.get("currency")
+    return {
+        "price_data": {
+            "currency": currency if isinstance(currency, str) and currency else "brl",
+            "unit_amount": price.get("unit_amount"),
+            "product": product,
+        },
+        "quantity": 1,
+    }
+
+
 def create_payment_checkout(
     *,
     customer: str,
     kind: str,
-    price: str,
+    method: PaymentMethod,
+    line_item: JsonObject,
     user_id: str,
-    target_id: str,
+    target_id: str | None,
     success_url: str,
     cancel_url: str,
 ) -> JsonObject:
-    """A hosted Checkout page for one event pass, paid once by card or Pix."""
+    """A hosted Checkout page paid once, by the one method the person chose.
+
+    Only that method is listed, so an account without Pix still opens card sessions; a Pix code
+    expires after `PIX_EXPIRES_SECONDS`. `line_item` is the whole Checkout line (a price id and
+    quantity for a pass, `pix_year_line_item` for a Plus year by Pix). A pass carries `target_id`
+    in its metadata; without one (a Plus year) the key is left out.
+    """
     metadata = {"user_id": user_id, "kind": kind, "target_id": target_id}
     return request(
         "POST",
@@ -259,8 +339,11 @@ def create_payment_checkout(
             "mode": "payment",
             "customer": customer,
             "client_reference_id": user_id,
-            "line_items": [{"price": price, "quantity": 1}],
-            "payment_method_types": ["card", "pix"],
+            "line_items": [line_item],
+            "payment_method_types": [method],
+            "payment_method_options": (
+                {"pix": {"expires_after_seconds": PIX_EXPIRES_SECONDS}} if method == "pix" else None
+            ),
             "metadata": metadata,
             "payment_intent_data": {"metadata": metadata},
             "locale": "pt-BR",
@@ -279,7 +362,8 @@ def create_portal(customer: str, return_url: str) -> str:
 
 
 def get_checkout_session(session_id: str) -> JsonObject:
-    return request("GET", f"/checkout/sessions/{session_id}")
+    # The intent tells a refused or abandoned Pix apart from one still waiting to be paid.
+    return request("GET", f"/checkout/sessions/{session_id}", {"expand": ["payment_intent"]})
 
 
 def get_subscription(subscription_id: str) -> JsonObject:

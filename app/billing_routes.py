@@ -13,11 +13,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 
-from app import billing, billing_db, db, plan_db, plans, santa_db
+from app import account_mail, account_rules, billing, billing_db, db, plan_db, plans, santa_db, santa_mail
 from app.account_routes import web_base
 from app.auth import current_user
 from app.limit import limit_billing
@@ -31,6 +31,11 @@ logger = logging.getLogger("wishly.billing")
 UNAVAILABLE = "O pagamento ainda não está disponível."
 STRIPE_DOWN = "Não foi possível abrir o pagamento agora. Tente de novo em instantes."
 ALREADY_PLUS = "Você já tem o Wishly Plus. Gerencie a assinatura nas configurações."
+METHOD_INVALID = "Escolha Cartão ou Pix."
+MONTHLY_CARD_ONLY = "O plano mensal é só no cartão. Para pagar por Pix, escolha o plano anual."
+PIX_UNAVAILABLE = "O pagamento por Pix não está disponível agora. Escolha Cartão para continuar."
+# `{data}` is filled with `santa_mail.long_date` of the end of the paid Pix year.
+PIX_TOO_FAR = "Seu Wishly Plus já está pago até {data}. Assine no cartão mais perto dessa data."
 
 
 class Offer(BaseModel):
@@ -50,6 +55,10 @@ class CheckoutBody(BaseModel):
     kind: str | None = None
     # For a pass: the list or the secret Santa group it frees.
     target_id: str | None = None
+    # A `str`, not a `Literal`, so a bad value is a pt-BR 400 instead of FastAPI's 422.
+    method: str | None = Field(
+        default=None, description="card or pix. Missing means card. Pix is for passes and plus_yearly only."
+    )
 
 
 class BillingRedirect(BaseModel):
@@ -136,6 +145,19 @@ def _pass_target(kind: Literal["list", "santa"], target_id: str, user: User) -> 
     return target_id
 
 
+def _trial_end(user: User) -> int | None:
+    """When a paid Pix year still runs, the Unix second the card subscription's first charge waits
+    for: the Pix end, but never sooner than Stripe allows. None without a running Pix year.
+    """
+    end = billing_db.pix_end(user["id"])
+    now = datetime.now(timezone.utc)
+    if end is None or end <= now:
+        return None
+    if end - now > billing.TRIAL_MAX:
+        raise HTTPException(409, PIX_TOO_FAR.format(data=santa_mail.long_date(end.isoformat())))
+    return int(max(end, now + billing.TRIAL_MIN).timestamp())
+
+
 @router.post("/api/billing/checkout", response_model=BillingRedirect)
 def checkout(body: CheckoutBody, user: User = Depends(current_user), _: None = Depends(limit_billing)) -> JsonObject:
     require_configured()
@@ -144,8 +166,14 @@ def checkout(body: CheckoutBody, user: User = Depends(current_user), _: None = D
     pass_kind = billing.PASS_KINDS.get(requested)
     if kind is None and pass_kind is None:
         raise HTTPException(400, "Escolha o plano mensal ou o anual.")
+    method = billing.PAYMENT_METHODS.get((body.method or "card").strip().lower())
+    if method is None:
+        raise HTTPException(400, METHOD_INVALID)
+    if method == "pix" and kind == "plus_monthly":
+        raise HTTPException(400, MONTHLY_CARD_ONLY)
     if has_live_subscription(user):
         raise HTTPException(409, ALREADY_PLUS)
+    trial_end = _trial_end(user) if kind is not None and method == "card" else None
     target = _pass_target(pass_kind, (body.target_id or "").strip(), user) if pass_kind else None
     price, data = _price(requested)
     customer = customer_for(user)
@@ -157,11 +185,24 @@ def checkout(body: CheckoutBody, user: User = Depends(current_user), _: None = D
             session = billing.create_payment_checkout(
                 customer=customer,
                 kind=requested,
-                price=price,
+                method=method,
+                line_item={"price": price, "quantity": 1},
                 user_id=user["id"],
                 target_id=target,
                 success_url=success_url,
                 cancel_url=f"{web}{back}",
+            )
+        elif kind == "plus_yearly" and method == "pix":
+            # A Pix year is paid once: Brazilian accounts have no Pix for subscriptions.
+            session = billing.create_payment_checkout(
+                customer=customer,
+                kind=requested,
+                method="pix",
+                line_item=billing.pix_year_line_item(data),
+                user_id=user["id"],
+                target_id=None,
+                success_url=success_url,
+                cancel_url=f"{web}/plano",
             )
         else:
             session = billing.create_subscription_checkout(
@@ -172,8 +213,11 @@ def checkout(body: CheckoutBody, user: User = Depends(current_user), _: None = D
                 user_id=user["id"],
                 success_url=success_url,
                 cancel_url=f"{web}/plano",
+                trial_end=trial_end,
             )
     except billing.StripeError as exc:
+        if method == "pix" and billing.pix_refused(exc):
+            raise HTTPException(409, PIX_UNAVAILABLE) from exc
         raise HTTPException(502, STRIPE_DOWN) from exc
     url = session.get("url")
     if not isinstance(url, str) or not url.startswith("https://"):
@@ -259,6 +303,9 @@ def apply_event(event: dict[str, Any]) -> None:
     if kind in {"checkout.session.completed", "checkout.session.async_payment_succeeded"}:
         # A Pix pass completes the session first and pays later, in the second event.
         apply_checkout(source)
+    elif kind in {"checkout.session.async_payment_failed", "checkout.session.expired"}:
+        # A Pix that was refused or never paid: nothing was granted, so nothing to undo.
+        logger.info("stripe checkout not paid type=%s", kind)
     elif kind in SUBSCRIPTION_EVENTS:
         subscription = _id(source.get("id"))
         if subscription:
@@ -282,7 +329,10 @@ def apply_checkout(session: dict[str, Any]) -> User | None:
     if session.get("mode") == "subscription" and subscription:
         return sync_subscription(subscription)
     if session.get("mode") == "payment":
-        grant_pass(session)
+        if str(_metadata(session).get("kind") or "") in billing.PLUS_KINDS:
+            grant_pix_year(session)
+        else:
+            grant_pass(session)
     return None
 
 
@@ -292,6 +342,20 @@ PASS_DAYS = 365
 def _metadata(session: dict[str, Any]) -> dict[str, Any]:
     metadata = session.get("metadata")
     return metadata if isinstance(metadata, dict) else {}
+
+
+def grant_pix_year(session: dict[str, Any]) -> bool:
+    """Records the Plus year of a paid one-off Pix session. True once it is recorded (now or before)."""
+    if session.get("payment_status") != "paid":
+        return False
+    user_id = session.get("client_reference_id") or _metadata_user(session)
+    session_id = session.get("id")
+    if not isinstance(user_id, str) or not user_id or not isinstance(session_id, str) or not session_id:
+        logger.warning("stripe pix session without a Wishly account")
+        return False
+    if billing_db.add_pix_year(user_id, session_id, plans.PIX_YEAR_MONTHS):
+        logger.info("pix year granted")
+    return True
 
 
 def grant_pass(session: dict[str, Any]) -> bool:
@@ -366,6 +430,26 @@ class SyncResponse(BaseModel):
     # What was bought: `plus`, `pass_list` or `pass_santa`, and for a pass the list or group.
     purchase: str = "plus"
     target_id: str | None = None
+    # `card` or `pix` when the session asked for one method only; None for a mixed or unknown one.
+    method: str | None = None
+    # True when the payment will not happen any more: the session expired or its Pix was refused.
+    failed: bool = False
+
+
+FAILED_INTENT_STATUSES = frozenset({"canceled", "requires_payment_method"})
+
+
+def _session_method(session: dict[str, Any]) -> str | None:
+    types = session.get("payment_method_types")
+    if isinstance(types, list) and len(types) == 1 and types[0] in billing.PAYMENT_METHODS:
+        return str(types[0])
+    return None
+
+
+def _intent_status(session: dict[str, Any]) -> str | None:
+    intent = session.get("payment_intent")
+    status = intent.get("status") if isinstance(intent, dict) else None
+    return status if isinstance(status, str) else None
 
 
 @router.post("/api/billing/sync", response_model=SyncResponse)
@@ -389,16 +473,23 @@ def sync(body: SyncBody, user: User = Depends(current_user), _: None = Depends(l
     except billing.StripeError as exc:
         raise HTTPException(502, STRIPE_DOWN) from exc
     stored = db.get_user(user["id"]) or user
+    method = _session_method(session)
     if session.get("mode") == "payment":
         metadata = _metadata(session)
+        kind = str(metadata.get("kind") or "pass_list")
         target = metadata.get("target_id")
+        paid = session.get("payment_status") == "paid"
+        failed = not paid and (session.get("status") == "expired" or _intent_status(session) in FAILED_INTENT_STATUSES)
+        is_plus = kind in billing.PLUS_KINDS
         return {
-            "pending": session.get("payment_status") != "paid",
+            "pending": not paid and not failed,
+            "failed": failed,
+            "method": method,
             "plan": plan_payload(stored),
-            "purchase": str(metadata.get("kind") or "pass_list"),
-            "target_id": target if isinstance(target, str) else None,
+            "purchase": "plus" if is_plus else kind,
+            "target_id": None if is_plus or not isinstance(target, str) else target,
         }
-    return {"pending": not plans.is_plus(stored), "plan": plan_payload(stored)}
+    return {"pending": not plans.is_plus(stored), "plan": plan_payload(stored), "method": method}
 
 
 @router.post("/api/billing/portal", response_model=BillingRedirect)
@@ -412,3 +503,33 @@ def portal(user: User = Depends(current_user), _: None = Depends(limit_billing))
     except billing.StripeError as exc:
         raise HTTPException(502, STRIPE_DOWN) from exc
     return {"url": url}
+
+
+# --- Reminder before a Pix year ends (sent from the daily `check-prices` cron) ---
+
+PIX_REMINDER_DAYS = 7
+PIX_REMINDER_BATCH = 50
+
+
+def remind_pix_years() -> int:
+    """E-mails once per Pix year that ends within `PIX_REMINDER_DAYS`; returns how many were sent.
+    A year is marked only after delivery succeeded, so a failed send is tried again on the next run."""
+    now = datetime.now(timezone.utc)
+    until = now + timedelta(days=PIX_REMINDER_DAYS)
+    web = web_base()
+    sent = 0
+    for row in billing_db.pix_years_to_remind(now.isoformat(), until.isoformat(), PIX_REMINDER_BATCH):
+        name = row["display_name"] or (account_rules.first_name(row["full_name"]) if row["full_name"] else None)
+        email = account_mail.plus_ending_email(name=name, until=santa_mail.long_date(row["expires_at"]), web=web)
+        delivered = account_mail.send_account_email(
+            row["email"],
+            email,
+            kind="plus_ending",
+            user_id=row["user_id"],
+            idempotency_key=f"plus-ending/{row['id']}",
+        )
+        if delivered and billing_db.mark_pix_reminded(row["id"], datetime.now(timezone.utc).isoformat()):
+            sent += 1
+    if sent:
+        logger.info("pix reminders sent count=%s", sent)
+    return sent

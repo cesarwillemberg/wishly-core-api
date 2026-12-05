@@ -1,4 +1,5 @@
-"""E-mails about the account: confirmation codes, e-mail change, password reset and password changed.
+"""E-mails about the account: confirmation codes, e-mail change, password reset, password changed and
+the reminder before a Pix-paid year of Wishly Plus ends.
 
 They use the same layout and colors as the price e-mail (`email_templates/layout.html`). Every value
 that comes from a person goes through `html.escape`. Delivery is best effort and returns a bool;
@@ -229,6 +230,31 @@ def password_changed_email(*, name: str | None, web: str, when: str) -> AccountE
         web=web,
         label="Aviso de segurança",
         text_lines=[f"Quando: {when} (horário de Brasília).", f"Não foi você? Redefina a senha: {reset_url}"],
+    )
+
+
+def plus_ending_email(*, name: str | None, until: str, web: str) -> AccountEmail:
+    """The one reminder before a Pix-paid year of Wishly Plus ends. `until` is the date already written
+    out in pt-BR (for example "10 de janeiro de 2028")."""
+    colors = palette.light()
+    plan_url = f"{web}/plano"
+    advice = (
+        "Para continuar sem os limites do plano grátis, pague mais um ano por Pix ou assine no cartão. "
+        "Se não fizer nada, nada é apagado: as listas que passam dos limites ficam só para leitura."
+    )
+    body = _paragraph(advice, colors) + _button("Continuar com o Wishly Plus", plan_url, colors)
+    return _render(
+        subject=f"Seu Wishly Plus termina em {until}",
+        preheader="Ele foi pago por Pix e não renova sozinho.",
+        heading="Seu Wishly Plus está terminando",
+        intro=(
+            f"{_greeting(name)} O ano do Wishly Plus que você pagou por Pix termina em {until}. Ele não renova sozinho."
+        ),
+        body=body,
+        safety="Você recebe este aviso uma vez por ano pago, porque o Wishly Plus pago por Pix não renova sozinho.",
+        web=web,
+        label="Wishly Plus",
+        text_lines=[advice, f"Continuar com o Wishly Plus: {plan_url}"],
     )
 
 

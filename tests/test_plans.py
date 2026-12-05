@@ -576,6 +576,66 @@ def test_a_member_past_the_free_membership_reads_the_other_lists(client, start, 
     assert client.post(f"/api/lists/{bia_list}/leave", headers=guest).status_code == 204
 
 
+def _pix_year_runs_out(user_id):
+    """Moves the account's Pix years, and the Plus they gave, to the past."""
+    past = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    _sql("UPDATE plus_pix_years SET expires_at = ? WHERE user_id = ?", past, user_id)
+    _sql("UPDATE users SET plus_until = ? WHERE id = ?", past, user_id)
+
+
+@pytest.fixture()
+def pix_year(client, start, shop):
+    """An account that paid a Pix year and made four lists with an item each."""
+    from app import billing_db
+
+    headers, user = _auth(client)
+    assert billing_db.add_pix_year(user["id"], "cs_year", plans.PIX_YEAR_MONTHS) is True
+    first = _lists(client, headers)[0]["id"]
+    created = [_new_list(client, headers, f"Lista {n}") for n in range(1, 4)]
+    assert all(response.status_code == 201 for response in created), [r.text for r in created]
+    ids = [first] + [response.json()["id"] for response in created]
+    for age, list_id in zip((40, 30, 20, 10), ids, strict=True):
+        _age_list(list_id, age)
+    for list_id in ids:
+        assert _add_item(client, headers, list_id).status_code == 201
+    return headers, user, ids
+
+
+def test_pix_year_lifts_the_limits(client, pix_year):
+    headers, user, ids = pix_year
+    from app import db
+
+    stored = db.get_user(user["id"])
+    assert stored is not None and stored["plus_status"] == "pix_year"
+    assert plans.is_plus(stored) and not plans.restricted(stored)
+    body = client.get("/api/me/plan", headers=headers).json()
+    assert body["plan"] == "plus"
+    assert all(entry["writable"] for entry in _lists(client, headers))
+    assert _add_item(client, headers, ids[3]).status_code == 201
+
+
+def test_pix_year_ended_reads_like_a_cancelled_subscription(client, pix_year):
+    headers, user, ids = pix_year
+    from app import db
+
+    _pix_year_runs_out(user["id"])
+    stored = db.get_user(user["id"])
+    assert stored is not None and plans.restricted(stored)
+    assert client.get("/api/me/plan", headers=headers).json()["plan"] == "free"
+    writable = {entry["id"]: entry["writable"] for entry in _lists(client, headers)}
+    assert writable == {ids[0]: True, ids[1]: True, ids[2]: False, ids[3]: False}
+    assert _add_item(client, headers, ids[2]).status_code == 402
+    assert client.get("/api/me/plan", headers=headers).json()["editable_lists"] == ids[:2]
+
+
+def test_pix_year_ended_legacy_is_never_read_only(client, pix_year):
+    headers, user, ids = pix_year
+    _pix_year_runs_out(user["id"])
+    _make_legacy(user["id"])
+    assert all(entry["writable"] for entry in _lists(client, headers))
+    assert _add_item(client, headers, ids[3]).status_code == 201
+
+
 def test_without_plans_start_nothing_is_read_only(client, lapsed, monkeypatch):
     headers, _user_row, ids, _items = lapsed
     monkeypatch.delenv("WISHLY_PLANS_START")
