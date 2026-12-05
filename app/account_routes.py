@@ -76,7 +76,7 @@ _NOT_VERIFIED = "Confirme seu e-mail para entrar. Abra o site para receber um no
 
 
 def web_base() -> str:
-    return (os.environ.get("PUBLIC_WEB_BASE") or "https://cesarwillemberg.github.io/wishly-mobile").rstrip("/")
+    return (os.environ.get("PUBLIC_WEB_BASE") or "https://wishly-web-sigma.vercel.app").rstrip("/")
 
 
 def clean_email(value: str | None) -> str:
