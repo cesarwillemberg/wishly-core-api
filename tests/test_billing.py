@@ -506,6 +506,31 @@ def test_a_pass_checkout_is_a_one_off_payment_for_an_own_target(client, stripe):
         assert client.post("/api/billing/checkout", json=body, headers=headers).status_code == 404
 
 
+def test_a_pass_bought_on_the_plans_page_returns_there_when_cancelled(client, stripe):
+    headers, _user = _auth(client)
+    list_id = _lists(client, headers)[0]["id"]
+    group = client.post(
+        "/api/secret-santa/groups",
+        json={"name": "Firma", "participants": ["Ana", "Bia", "Caio"], "exclusions": []},
+        headers=headers,
+    ).json()
+    cases = [
+        ({"kind": "pass_list", "target_id": list_id, "back": "plano"}, "/plano"),
+        ({"kind": "pass_santa", "target_id": group["id"], "back": " Plano "}, "/plano"),
+        # Without `back`, or with anything else, the pass returns to its list or group.
+        ({"kind": "pass_list", "target_id": list_id}, f"/list/{list_id}"),
+        ({"kind": "pass_list", "target_id": list_id, "back": "https://evil.example"}, f"/list/{list_id}"),
+        ({"kind": "pass_santa", "target_id": group["id"], "back": "/list/x"}, f"/amigo-secreto/{group['id']}"),
+        # Plus always returns to the plans page.
+        ({"kind": "plus_monthly", "back": "https://evil.example"}, "/plano"),
+    ]
+    for body, back in cases:
+        response = client.post("/api/billing/checkout", json=body, headers=headers)
+        assert response.status_code == 200, response.text
+        sent = stripe.posted("/checkout/sessions")[-1]
+        assert sent["cancel_url"] == f"https://wishly.example{back}", body
+
+
 def test_a_paid_pass_takes_the_list_out_of_the_limits(client, stripe, plans_on):
     headers, user = _auth(client)
     first = _lists(client, headers)[0]["id"]

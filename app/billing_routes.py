@@ -59,6 +59,11 @@ class CheckoutBody(BaseModel):
     method: str | None = Field(
         default=None, description="card or pix. Missing means card. Pix is for passes and plus_yearly only."
     )
+    # Where a pass returns when the person gives up on Stripe's page. Only "plano" (the plans page)
+    # changes it; anything else keeps the list or the group, so no address comes from the client.
+    back: str | None = Field(
+        default=None, description="plano: a pass bought on the plans page returns there when cancelled."
+    )
 
 
 class BillingRedirect(BaseModel):
@@ -145,6 +150,13 @@ def _pass_target(kind: Literal["list", "santa"], target_id: str, user: User) -> 
     return target_id
 
 
+def _pass_back(kind: Literal["list", "santa"], target_id: str, back: str | None) -> str:
+    """The page a pass returns to when cancelled: the plans page when asked, else the list or group."""
+    if (back or "").strip().lower() == "plano":
+        return "/plano"
+    return f"/list/{target_id}" if kind == "list" else f"/amigo-secreto/{target_id}"
+
+
 def _trial_end(user: User) -> int | None:
     """When a paid Pix year still runs, the Unix second the card subscription's first charge waits
     for: the Pix end, but never sooner than Stripe allows. None without a running Pix year.
@@ -181,7 +193,7 @@ def checkout(body: CheckoutBody, user: User = Depends(current_user), _: None = D
     success_url = f"{web}/plano/obrigado?session_id={{CHECKOUT_SESSION_ID}}"
     try:
         if pass_kind is not None and target is not None:
-            back = f"/list/{target}" if pass_kind == "list" else f"/amigo-secreto/{target}"
+            back = _pass_back(pass_kind, target, body.back)
             session = billing.create_payment_checkout(
                 customer=customer,
                 kind=requested,
