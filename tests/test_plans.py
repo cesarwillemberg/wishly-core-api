@@ -187,7 +187,7 @@ def test_usage_counts_shared_lists_memberships_and_live_santa_groups(client, sta
     assert group.status_code == 201, group.text
     assert client.get("/api/me/plan", headers=owner).json()["usage"]["santa_groups"] == 1
     # An event that already happened frees the slot.
-    _sql("UPDATE santa_groups SET event_at = ? WHERE id = ?", "2026-01-02T00:00:00+00:00", group.json()["id"])
+    _sql("UPDATE events SET starts_at = ? WHERE id = ?", "2026-01-02T00:00:00+00:00", group.json()["id"])
     assert client.get("/api/me/plan", headers=owner).json()["usage"]["santa_groups"] == 0
     assert owner_user["id"] != guest_user["id"]
 
@@ -428,7 +428,7 @@ def test_free_organizers_run_one_live_group(client, start):
     assert client.delete(f"/api/secret-santa/groups/{first.json()['id']}", headers=headers).status_code == 204
     second = _group(client, headers, NAMES[:3])
     assert second.status_code == 201
-    _sql("UPDATE santa_groups SET event_at = ? WHERE id = ?", "2026-01-02T00:00:00+00:00", second.json()["id"])
+    _sql("UPDATE events SET starts_at = ? WHERE id = ?", "2026-01-02T00:00:00+00:00", second.json()["id"])
     assert _group(client, headers, NAMES[:3]).status_code == 201
 
 

@@ -1,5 +1,9 @@
 """Database operations for secret Santa groups (SQLite and Postgres, through `app.db.connect`).
 
+A group is an event (`app/events_db.py`): owner, name, date, retention and creation time live in
+`events`, the draw state in `santa_groups`, both under the same id. Reads join them back with the
+old column names, so `SantaGroup` and every answer stay as they were.
+
 Every read ignores a group whose `delete_after` has passed, so the retention date holds even
 before the cleanup removes the rows.
 """
@@ -10,12 +14,22 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 from uuid import uuid4
 
+from app import events_db
 from app.db import connect, get_item, list_items, utc_now
-from app.rows import Item, SantaGroup, SantaParticipant, SantaWish
+from app.rows import EventKind, Item, SantaGroup, SantaParticipant, SantaWish
 from app.santa_draw import DrawError, DrawResult, draw
 from app.santa_rules import delete_after, name_key
 
 Row = Any
+
+KIND: EventKind = "secret_santa"
+
+# A group row: the draw state plus the shared event columns under their old names.
+_GROUP = """
+santa_groups.*, events.owner_id AS owner_id, events.title AS name, events.starts_at AS event_at,
+events.delete_after AS delete_after, events.created_at AS created_at
+FROM santa_groups JOIN events ON events.id = santa_groups.id
+"""
 
 
 def row_to_group(row: Row) -> SantaGroup:
@@ -89,25 +103,30 @@ def create_group(
     now = utc_now()
     group_id = str(uuid4())
     with connect() as conn:
+        events_db.insert_event(
+            conn,
+            group_id,
+            KIND,
+            owner_id,
+            fields["name"],
+            fields.get("event_at"),
+            delete_after(fields.get("event_at"), now),
+            now,
+        )
         conn.execute(
             """
             INSERT INTO santa_groups (
-              id, owner_id, slug, name, event_at, budget_min_cents, budget_max_cents, allow_self_join,
-              avoid_reciprocal, status, draw_version, relaxed, delete_after, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 0, 0, ?, ?, ?)
+              id, slug, budget_min_cents, budget_max_cents, allow_self_join,
+              avoid_reciprocal, status, draw_version, relaxed, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'draft', 0, 0, ?)
             """,
             (
                 group_id,
-                owner_id,
                 slug,
-                fields["name"],
-                fields.get("event_at"),
                 fields.get("budget_min_cents"),
                 fields.get("budget_max_cents"),
                 1 if fields.get("allow_self_join", True) else 0,
                 1 if fields.get("avoid_reciprocal") else 0,
-                delete_after(fields.get("event_at"), now),
-                now,
                 now,
             ),
         )
@@ -127,29 +146,44 @@ def create_group(
     return found
 
 
+_GROUP_COUNTS = """
+(SELECT COUNT(*) FROM santa_participants AS p
+ WHERE p.group_id = santa_groups.id AND p.claimed_at IS NOT NULL) AS joined_count,
+(SELECT COUNT(*) FROM santa_participants AS p WHERE p.group_id = santa_groups.id) AS total_count
+"""
+
+
 def groups_for_owner(owner_id: str) -> list[tuple[SantaGroup, int, int]]:
     """Each live group with how many people claimed a name and how many there are."""
     with connect() as conn:
         rows = conn.execute(
-            """
-            SELECT santa_groups.*,
-                   (SELECT COUNT(*) FROM santa_participants AS p
-                    WHERE p.group_id = santa_groups.id AND p.claimed_at IS NOT NULL) AS joined_count,
-                   (SELECT COUNT(*) FROM santa_participants AS p
-                    WHERE p.group_id = santa_groups.id) AS total_count
-            FROM santa_groups
-            WHERE owner_id = ? AND delete_after > ?
-            ORDER BY created_at DESC
+            f"""
+            SELECT {_GROUP_COUNTS}, {_GROUP}
+            WHERE events.owner_id = ? AND events.delete_after > ?
+            ORDER BY events.created_at DESC
             """,
             (owner_id, utc_now()),
         ).fetchall()
     return [(row_to_group(row), int(row["joined_count"]), int(row["total_count"])) for row in rows]
 
 
+def groups_with_counts(group_ids: Sequence[str]) -> dict[str, tuple[SantaGroup, int, int]]:
+    """Live groups by id, each with how many people claimed a name and how many there are."""
+    if not group_ids:
+        return {}
+    marks = ", ".join("?" for _ in group_ids)
+    with connect() as conn:
+        rows = conn.execute(
+            f"SELECT {_GROUP_COUNTS}, {_GROUP} WHERE santa_groups.id IN ({marks}) AND events.delete_after > ?",
+            (*group_ids, utc_now()),
+        ).fetchall()
+    return {row["id"]: (row_to_group(row), int(row["joined_count"]), int(row["total_count"])) for row in rows}
+
+
 def group_for_owner(group_id: str, owner_id: str) -> SantaGroup | None:
     with connect() as conn:
         row = conn.execute(
-            "SELECT * FROM santa_groups WHERE id = ? AND owner_id = ? AND delete_after > ?",
+            f"SELECT {_GROUP} WHERE santa_groups.id = ? AND events.owner_id = ? AND events.delete_after > ?",
             (group_id, owner_id, utc_now()),
         ).fetchone()
     return row_to_group(row) if row else None
@@ -158,10 +192,25 @@ def group_for_owner(group_id: str, owner_id: str) -> SantaGroup | None:
 def group_by_slug(slug: str) -> SantaGroup | None:
     with connect() as conn:
         row = conn.execute(
-            "SELECT * FROM santa_groups WHERE slug = ? AND delete_after > ?",
+            f"SELECT {_GROUP} WHERE santa_groups.slug = ? AND events.delete_after > ?",
             (slug, utc_now()),
         ).fetchone()
     return row_to_group(row) if row else None
+
+
+def participations(user_id: str) -> list[SantaParticipant]:
+    """The people tied to this account in live groups, the ones it organizes included. At most one
+    per group (unique index)."""
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT p.* FROM santa_participants AS p
+            JOIN events ON events.id = p.group_id
+            WHERE p.user_id = ? AND events.delete_after > ?
+            """,
+            (user_id, utc_now()),
+        ).fetchall()
+    return [row_to_participant(row) for row in rows]
 
 
 def participants(group_id: str) -> list[SantaParticipant]:
@@ -197,36 +246,31 @@ def wishlist_flags(group_id: str) -> set[str]:
     return {row["id"] for row in rows}
 
 
-_GROUP_COLUMNS = {
-    "name",
-    "event_at",
-    "budget_min_cents",
-    "budget_max_cents",
-    "allow_self_join",
-    "avoid_reciprocal",
-    "delete_after",
-}
+# Group fields kept in `events`, by their name in `SantaGroup`.
+_EVENT_COLUMNS = {"name": "title", "event_at": "starts_at", "delete_after": "delete_after"}
+_GROUP_COLUMNS = {"budget_min_cents", "budget_max_cents", "allow_self_join", "avoid_reciprocal"}
 
 
 def update_group(group_id: str, changes: Mapping[str, Any]) -> None:
+    event = {_EVENT_COLUMNS[key]: value for key, value in changes.items() if key in _EVENT_COLUMNS}
     sets = {key: value for key, value in changes.items() if key in _GROUP_COLUMNS}
-    if not sets:
+    if not sets and not event:
         return
     for key in ("allow_self_join", "avoid_reciprocal"):
         if key in sets:
             sets[key] = 1 if sets[key] else 0
-    assignments = ", ".join(f"{key} = ?" for key in sets)
+    now = utc_now()
     with connect() as conn:
+        events_db.update_event(conn, group_id, event, now)
+        assignments = "".join(f"{key} = ?, " for key in sets)
         conn.execute(
-            f"UPDATE santa_groups SET {assignments}, updated_at = ? WHERE id = ?",
-            (*sets.values(), utc_now(), group_id),
+            f"UPDATE santa_groups SET {assignments}updated_at = ? WHERE id = ?", (*sets.values(), now, group_id)
         )
 
 
 def delete_group(group_id: str, owner_id: str) -> bool:
-    with connect() as conn:
-        cursor = conn.execute("DELETE FROM santa_groups WHERE id = ? AND owner_id = ?", (group_id, owner_id))
-        return cursor.rowcount > 0
+    """The group, its people, wishes, exclusions and pairs go with the event (cascade)."""
+    return events_db.delete_event(group_id, owner_id, KIND)
 
 
 def participant_count(group_id: str) -> int:
@@ -517,21 +561,7 @@ def set_email(participant_id: str, email: str | None) -> None:
 
 def delete_expired_groups(now: str, *, batch: int = 500) -> int:
     """Deletes groups past `delete_after`; participants, wishes, exclusions and pairs cascade."""
-    deleted = 0
-    while True:
-        with connect() as conn:
-            cursor = conn.execute(
-                """
-                DELETE FROM santa_groups WHERE id IN (
-                  SELECT id FROM santa_groups WHERE delete_after <= ? ORDER BY delete_after LIMIT ?
-                )
-                """,
-                (now, batch),
-            )
-            count = cursor.rowcount
-        deleted += max(count, 0)
-        if count < batch:
-            return deleted
+    return events_db.delete_expired(now, KIND, batch=batch)
 
 
 def _untie(conn: Any, group_id: str, user_id: str) -> None:

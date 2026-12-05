@@ -112,11 +112,12 @@ def _active_santa(conn: Any, owner_id: str, now: str) -> int:
     return _count(
         conn.execute(
             """
-            SELECT COUNT(*) AS n FROM santa_groups
-            WHERE owner_id = ? AND delete_after > ? AND (event_at IS NULL OR event_at > ?)
+            SELECT COUNT(*) AS n FROM events
+            WHERE kind = 'secret_santa' AND owner_id = ? AND delete_after > ?
+              AND (starts_at IS NULL OR starts_at > ?)
               AND NOT EXISTS (
                 SELECT 1 FROM event_passes AS p
-                WHERE p.kind = 'santa' AND p.target_id = santa_groups.id AND p.expires_at > ?
+                WHERE p.kind = 'santa' AND p.target_id = events.id AND p.expires_at > ?
               )
             """,
             (owner_id, now, now, now),
