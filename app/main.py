@@ -291,7 +291,7 @@ def _short_base(request: Request) -> str:
 
 
 def _web_base() -> str:
-    return (os.environ.get("PUBLIC_WEB_BASE") or "https://cesarwillemberg.github.io/wishly-mobile").rstrip("/")
+    return (os.environ.get("PUBLIC_WEB_BASE") or "https://wishly-web-sigma.vercel.app").rstrip("/")
 
 
 def _owner_label(user: User | None) -> str:
